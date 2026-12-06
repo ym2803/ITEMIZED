@@ -234,6 +234,7 @@
           <input id="nsFind" type="search" placeholder="SKU atau nama barang">
           <button id="nsReload" class="btn" style="flex:none">Muat ulang</button>
         </div>
+        <label id="nsRakWrap" class="chk" style="margin:10px 0 0" hidden><input id="nsRakOnly" type="checkbox" checked> <span>Hanya rak yang diinput: <b id="nsRakName">-</b></span></label>
         <ul id="nsList" class="hist"></ul>
         <p id="nsNote" class="muted" style="margin:8px 0 0"></p>
       </details>
@@ -582,7 +583,7 @@ $('#selSesi').onchange = e => {
   S.sesiId = e.target.value; store.set('sesiId', S.sesiId); applyMode(true);
   if (!$('#tab-rekap').hidden) loadRekap(); if (!$('#tab-edit').hidden) loadEdit(); if (!$('#tab-admin').hidden){ loadBin(); loadSheetLinks(); renderImport(); }
 };
-$('#inLokasi').oninput = e => { S.lokasi = e.target.value.trim().toUpperCase(); store.set('lokasi', S.lokasi); };
+$('#inLokasi').oninput = e => { S.lokasi = e.target.value.trim().toUpperCase(); store.set('lokasi', S.lokasi); if (typeof renderNS === 'function' && curRak()){ clearTimeout(nsT); nsT = setTimeout(renderNS, 200); } };
 
 /* ============ TAB ============ */
 function showTab(name){
@@ -751,7 +752,7 @@ async function loadNS(quiet){
   if (!S.sesiId){ NS.rows = []; return renderNS(); }
   const id = S.sesiId; if (!quiet) $('#nsNote').textContent = 'Memuat…';
   try{
-    const r = await api('rekap', {sesi_id: id, fmt: 'n'});
+    const r = await api('rekap', {sesi_id: id, fmt: curRak() ? 'a' : 'n'});   // mode Itemize + Rak butuh kolom rak system (fmt a)
     if (id !== S.sesiId) return;
     r.rows = decodeRekap(r);
     const map = {};
@@ -761,18 +762,26 @@ async function loadNS(quiet){
     NS.rows = r.rows.filter(x => x.status === 'Belum di-scan'); NS.sesi = id; renderNS();
   }catch(e){ if (!quiet){ $('#nsNote').textContent = ''; toast(e.message, true); } }
 }
+const nsRakOnly = () => curRak() && $('#nsRakOnly').checked;
 function renderNS(){
   const q = $('#nsFind').value.trim().toLowerCase(), MAX = 15;
   const done = new Set((S.hist[S.sesiId] || []).filter(x => x.baru !== false).map(x => x.sku));
   const sc = k => CACHE.sesi === S.sesiId && CACHE.map[k] && CACHE.map[k].scanned;
-  const rows = NS.rows.filter(r => !done.has(r.sku) && !sc(r.sku) && (!q || r.sku.toLowerCase().includes(q) || r.nama.toLowerCase().includes(q)));
+  // Mode Itemize + Rak: opsi "Hanya rak yang diinput" = hanya barang yang rak system-nya sama dengan rak yang diisi (seperti Not Yet Scanned di Stock Take).
+  const rakOn = nsRakOnly(), rakIn = String(S.lokasi || '').trim().toUpperCase();
+  $('#nsRakWrap').hidden = !curRak(); $('#nsRakName').textContent = rakIn || '(belum diisi)';
+  const inRak = r => String(r.lokasi || '').split(',').some(x => x.trim().toUpperCase() === rakIn);
+  const rows = (rakOn && !rakIn) ? [] : NS.rows.filter(r => !done.has(r.sku) && !sc(r.sku) && (!rakOn || inRak(r)) && (!q || r.sku.toLowerCase().includes(q) || r.nama.toLowerCase().includes(q)));
   $('#nsList').innerHTML = rows.slice(0, MAX).map(r =>
     `<li><div class="hs">${esc(r.sku)}<span class="hn">${esc(r.nama)}</span></div>
      <div class="hr"><button class="btn hx" data-sku="${esc(r.sku)}">Catat</button></div></li>`).join('');
-  $('#nsNote').textContent = NS.sesi !== S.sesiId ? '' : `${rows.length} barang belum discan` + (rows.length > MAX ? `, menampilkan ${MAX} pertama. Ketik untuk mempersempit.` : '') + '. Hasil scan petugas lain muncul setelah Muat ulang.';
+  if (rakOn && !rakIn){ $('#nsNote').textContent = 'Isi rak / lokasi dulu untuk melihat barang yang belum discan di rak itu.'; return; }
+  $('#nsNote').textContent = NS.sesi !== S.sesiId ? '' : `${rows.length} barang belum discan` + (rakOn ? ` di rak ${rakIn}` : '') + (rows.length > MAX ? `, menampilkan ${MAX} pertama. Ketik untuk mempersempit.` : '') + '. Hasil scan petugas lain muncul setelah Muat ulang.';
 }
 $('#nsBox').addEventListener('toggle', () => { if ($('#nsBox').open && NS.sesi !== S.sesiId) loadNS(); });
 $('#nsReload').onclick = () => loadNS();
+$('#nsRakOnly').checked = store.get('nsRakOnly', true);
+$('#nsRakOnly').onchange = e => { store.set('nsRakOnly', e.target.checked); renderNS(); };
 let nsT = null; $('#nsFind').oninput = () => { clearTimeout(nsT); nsT = setTimeout(renderNS, 150); };   // master besar: jangan saring tiap ketukan
 $('#nsList').onclick = e => {
   const b = e.target.closest('.hx'); if (!b) return;
