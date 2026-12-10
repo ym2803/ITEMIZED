@@ -154,7 +154,7 @@
   <h1>ITEMIZED</h1>
   <p>Masukkan PIN dari admin untuk mulai menghitung stok atau hubungi WA <a href="https://wa.me/6282115303443" target="_blank" rel="noopener" style="color:inherit;font-weight:700;text-decoration:underline">+6282115303443</a></p>
   <label for="pin">PIN</label>
-  <input id="pin" type="password" inputmode="numeric" autocomplete="current-password">
+  <input id="pin" type="password" inputmode="text" autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false">
   <div style="height:12px"></div>
   <button id="btnLogin" class="btn primary block">Masuk</button>
   <p id="loginErr" class="muted" role="alert" style="color:var(--short);margin-top:12px"></p>
@@ -298,10 +298,10 @@
       </div>
       <div class="card" id="cardUsers">
         <h2>Kelola user</h2>
-        <p class="muted">Tambah petugas/admin baru tanpa membuka Google Sheet. PIN 4-12 huruf/angka, harus unik. User baru langsung bisa login.</p>
+        <p class="muted">Tambah petugas/admin baru tanpa membuka Google Sheet. PIN bebas (huruf saja, angka saja, atau campuran), minimal 4 karakter tanpa spasi, harus unik. User baru langsung bisa login.</p>
         <div class="row" style="flex-wrap:wrap">
           <div style="flex:1 1 140px"><label for="usNama">Nama</label><input id="usNama" type="text" placeholder="mis. Budi" autocomplete="off"></div>
-          <div style="flex:1 1 110px"><label for="usPin">PIN</label><input id="usPin" type="text" placeholder="mis. 4821" autocomplete="off" inputmode="text"></div>
+          <div style="flex:1 1 110px"><label for="usPin">PIN</label><input id="usPin" type="text" placeholder="mis. 4821 / kasir1 / abcd" autocomplete="off" inputmode="text" autocapitalize="off" autocorrect="off" spellcheck="false"></div>
           <div style="flex:1 1 110px"><label for="usRole">Peran</label><select id="usRole"><option value="petugas">Petugas</option><option value="admin">Admin</option></select></div>
         </div>
         <div style="height:12px"></div>
@@ -500,7 +500,7 @@ async function api(action, data = {}){
       res = await fetch(CONFIG.API_URL, {
         method: 'POST', redirect: 'follow', signal: ac.signal,
         headers: {'Content-Type': 'text/plain;charset=utf-8'},   // menghindari preflight CORS
-        body: JSON.stringify(Object.assign({action, pin: S.pin}, data))
+        body: JSON.stringify(Object.assign({}, data, {action, pin: S.pin}))   // PIN login selalu terakhir: tidak tertimpa field data (mis. PIN user baru)
       });
     }catch(e){ throw new NetError('Tidak ada koneksi'); }
     try{ j = await res.json(); }catch(e){ throw new NetError('Respons server tidak valid'); }
@@ -1494,9 +1494,10 @@ function renderUsers(){
 $('#btnUsAdd').onclick = async () => {
   const nama = $('#usNama').value.trim(), pin = $('#usPin').value.trim(), role = $('#usRole').value;
   if (!nama || !pin) return toast('Nama dan PIN wajib diisi', true);
+  if (pin.length < 4 || /\s/.test(pin)) return toast('PIN minimal 4 karakter dan tanpa spasi', true);
   const b = $('#btnUsAdd'); b.disabled = true;
   try{
-    await api('addUser', {nama, pin, role});
+    await api('addUser', {nama, pinBaru: pin, role});
     $('#usNama').value = ''; $('#usPin').value = ''; $('#usMsg').textContent = '';
     toast('User ditambahkan'); await loadUsers();
   }catch(e){ toast(e.message, true); } finally{ b.disabled = false; }
@@ -1509,9 +1510,9 @@ $('#usList').onclick = async e => {
       if (!confirm(`Hapus user ${u.nama}? PIN-nya tidak bisa dipakai lagi.`)) return;
       await api('deleteUser', {nama: u.nama}); toast('User dihapus');
     }else{
-      const pin = prompt(`PIN baru untuk ${u.nama} (4-12 huruf/angka):`);
+      const pin = prompt(`PIN baru untuk ${u.nama} (minimal 4 karakter, huruf/angka bebas, tanpa spasi):`);
       if (pin === null || !pin.trim()) return;
-      await api('updateUser', {nama: u.nama, pin: pin.trim()}); toast('PIN diganti');
+      await api('updateUser', {nama: u.nama, pinBaru: pin.trim()}); toast('PIN diganti');
     }
     await loadUsers();
   }catch(err){ toast(err.message, true); }
