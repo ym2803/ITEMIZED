@@ -1,0 +1,1432 @@
+/**
+ * CEK RAK - Backend (Google Apps Script)
+ * Pasang di: Google Sheet > Extensions > Apps Script
+ * Langkah: jalankan setupSheets() sekali, lalu Deploy > New deployment > Web app.
+ */
+
+const TZ = Session.getScriptTimeZone();
+const HEADERS = {
+  master:   ['sku', 'nama_barang', 'lokasi', 'qty_system', 'barcode'],   // barcode (kolom E, opsional): hasil scan barcode otomatis diganti SKU-nya
+  sesi:     ['sesi_id', 'nama_sesi', 'status', 'dibuat_oleh', 'dibuat_pada', 'mode', 'rak'],
+  scan_log: ['scan_id', 'sesi_id', 'sku', 'qty', 'lokasi', 'petugas', 'waktu', 'status', 'tipe'],
+  users:    ['nama', 'pin', 'role'],
+  recycle_bin: ['bin_id', 'dihapus_pada', 'dihapus_oleh', 'scan_id', 'sesi_id', 'sku', 'qty', 'lokasi', 'petugas', 'waktu', 'status', 'tipe']
+};
+// Kolom yang harus disimpan sebagai teks (supaya barcode & PIN tidak berubah jadi angka)
+const TEXT_COLS = { master: [1, 5], sesi: [1, 5], scan_log: [1, 2, 3, 7], users: [2], recycle_bin: [1, 2, 4, 5, 6, 10] };
+
+/* ---------- Setup awal ---------- */
+function setupSheets() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  Object.keys(HEADERS).forEach(function (name) {
+    let sh = ss.getSheetByName(name);
+    if (!sh) sh = ss.insertSheet(name);
+    const h = HEADERS[name];
+    sh.getRange(1, 1, 1, h.length).setValues([h]).setFontWeight('bold').setBackground('#FFD43B');
+    sh.setFrozenRows(1);
+    TEXT_COLS[name].forEach(function (c) {
+      sh.getRange(1, c, sh.getMaxRows(), 1).setNumberFormat('@');
+    });
+  });
+  const users = ss.getSheetByName('users');
+  if (users.getLastRow() < 2) {
+    users.getRange(2, 1, 2, 3).setValues([['Admin', '1234', 'admin'], ['Petugas 1', '1111', 'petugas']]);
+  }
+  const def = ss.getSheetByName('Sheet1') || ss.getSheetByName('Sheet 1');
+  if (def && def.getLastRow() === 0 && ss.getSheets().length > 1) ss.deleteSheet(def);
+  SpreadsheetApp.getUi().alert('Selesai. Ganti PIN contoh di sheet "users" sebelum dipakai.');
+}
+
+/* ---------- Pintu masuk API ---------- */
+function doGet() { return json_({ ok: true, data: 'Cek Rak API aktif' }); }
+
+function doPost(e) {
+  try {
+    const req = JSON.parse(e.postData.contents);
+    const user = auth_(req.pin);
+    const fn = ACTIONS[req.action];
+    if (!fn) throw new Error('Aksi tidak dikenal: ' + req.action);
+    return json_({ ok: true, data: fn(req, user) });
+  } catch (err) {
+    return json_({ ok: false, error: String(err.message || err) });
+  }
+}
+
+function json_(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+}
+
+/* ---------- Helper ---------- */
+const SH_MEMO = {};
+function sh_(name) {
+  if (SH_MEMO[name]) return SH_MEMO[name];
+  const s = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(name);
+  if (!s) throw new Error('Sheet "' + name + '" belum ada. Jalankan setupSheets() dulu.');
+  return (SH_MEMO[name] = s);
+}
+function rows_(name) {
+  const s = sh_(name), n = s.getLastRow() - 1;
+  return n > 0 ? s.getRange(2, 1, n, HEADERS[name].length).getValues() : [];
+}
+function now_() { return Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm:ss'); }
+
+// Daftar user disimpan di cache 5 menit supaya tiap scan tidak membaca sheet users.
+function usersMap_(fresh) {
+  const c = CacheService.getScriptCache();
+  if (!fresh) { const hit = c.get('users_v1'); if (hit) return JSON.parse(hit); }
+  const map = {};
+  rows_('users').forEach(function (r) {
+    const p = String(r[1]).trim();
+    if (p) map[p] = { nama: String(r[0]), role: String(r[2]).toLowerCase() === 'admin' ? 'admin' : 'petugas' };
+  });
+  c.put('users_v1', JSON.stringify(map), 300);
+  return map;
+}
+// PIN: bebas (huruf saja / angka saja / campuran / simbol), minimal 4 karakter, tanpa spasi, maksimal 50.
+function pinOk_(pin) { return typeof pin === 'string' && pin.length >= 4 && pin.length <= 50 && !/\s/.test(pin); }
+function auth_(pin) {
+  pin = String(pin || '').trim();
+  if (!pin) throw new Error('PIN kosong');
+  let u = usersMap_(false)[pin];
+  if (!u) u = usersMap_(true)[pin];          // mungkin user baru ditambahkan: baca ulang sekali
+  if (!u) throw new Error('PIN salah');
+  return u;
+}
+function requireAdmin_(user) { if (user.role !== 'admin') throw new Error('Hanya admin yang boleh melakukan ini'); }
+
+function getSesi_(id) {
+  const rows = rows_('sesi');
+  for (let i = 0; i < rows.length; i++) {
+    if (String(rows[i][0]) === String(id)) {
+      return { id: String(rows[i][0]), nama: String(rows[i][1]), status: String(rows[i][2]), row: i + 2,
+               mode: String(rows[i][5] || '').toLowerCase() === 'itemize' ? 'itemize' : 'opname',
+               rak: String(rows[i][5] || '').toLowerCase() === 'itemize' && String(rows[i][6] || '').toLowerCase() === 'ya' };
+    }
+  }
+  return null;
+}
+
+/* ---------- Indeks SKU master (untuk master besar, mis. 100rb baris) ----------
+   TextFinder harus menyisir seluruh kolom SKU di setiap pencarian, jadi makin lambat saat master membesar.
+   Indeks ini membagi SKU ke 256 "bucket" di cache (isi tiap bucket: baris "sku<TAB>nomor_baris"), sehingga satu
+   pencarian cukup membaca satu bucket kecil lalu satu baris sheet. Indeks dibangun sekali per versi master
+   (MVER + jumlah baris) dan otomatis dibangun ulang bila cache hilang. Jika indeks gagal dipakai, pencarian
+   kembali ke TextFinder seperti sebelumnya. Pencocokan tidak membedakan huruf besar/kecil (sama dengan TextFinder). */
+const MI_BUCKETS = 256;
+function miHash_(low) { let h = 5381; for (let i = 0; i < low.length; i++) h = ((h * 33) ^ low.charCodeAt(i)) >>> 0; return h % MI_BUCKETS; }
+function miVer_(s) { return masterVer_() + '.' + s.getLastRow(); }
+function buildMasterIndex_(s, ver) {
+  const n = s.getLastRow() - 1;
+  if (n < 1) return false;
+  const buckets = [];
+  for (let i = 0; i < MI_BUCKETS; i++) buckets.push([]);
+  s.getRange(2, 1, n, 1).getValues().forEach(function (r, i) {
+    const low = String(r[0]).trim().toLowerCase();
+    if (!low || /[\t\n]/.test(low)) return;
+    buckets[miHash_(low)].push(low + '\t' + (i + 2));
+  });
+  const c = CacheService.getScriptCache();
+  try {
+    for (let i = 0; i < MI_BUCKETS; i += 32) {
+      const obj = {};
+      for (let j = i; j < Math.min(i + 32, MI_BUCKETS); j++) obj['mi' + ver + '_' + j] = buckets[j].length ? buckets[j].join('\n') : '-';
+      c.putAll(obj, 21600);
+    }
+  } catch (e) { return false; }
+  return true;
+}
+// Nomor baris master untuk satu SKU: array (bisa kosong = tidak ada) atau null bila indeks tidak tersedia
+function masterRows_(s, sku) {
+  const low = String(sku).trim().toLowerCase();
+  if (!low || /[\t\n]/.test(low)) return null;
+  const c = CacheService.getScriptCache(), ver = miVer_(s), key = 'mi' + ver + '_' + miHash_(low);
+  let txt = c.get(key);
+  if (txt == null) {
+    if (!buildMasterIndex_(s, ver)) return null;
+    txt = c.get(key);
+    if (txt == null) return null;
+  }
+  const out = [];
+  if (txt !== '-') txt.split('\n').forEach(function (ln) {
+    const p = ln.indexOf('\t');
+    if (p > 0 && ln.slice(0, p) === low) out.push(Number(ln.slice(p + 1)));
+  });
+  return out;
+}
+/* ---------- ★ Barcode → SKU (kolom E "barcode" di sheet master) ----------
+   Satu SKU boleh punya beberapa barcode di satu sel (pisahkan dengan koma / titik koma / spasi / |).
+   Bila yang discan SUDAH berupa SKU di master, dipakai apa adanya (SKU menang atas barcode). Bila bukan SKU
+   tapi cocok dengan sebuah barcode, otomatis diganti SKU pemiliknya — dicatat, ditampilkan, dan dihitung sebagai SKU.
+   Indeks barcode memakai cache bucket yang sama seperti indeks SKU (otomatis dibangun ulang tiap versi master).
+   Habis mengedit kolom barcode langsung di sheet, jalankan refreshMaster() agar cache diperbarui. */
+function bcSplit_(v) {
+  return String(v === null || v === undefined ? '' : v).split(/[\s,;|]+/).map(function (x) { return x.trim().toLowerCase(); })
+    .filter(function (x) { return x && !/[\t\n]/.test(x); });
+}
+function buildBarcodeIndex_(s, ver) {
+  const n = s.getLastRow() - 1;
+  if (n < 1) return false;
+  const buckets = [];
+  for (let i = 0; i < MI_BUCKETS; i++) buckets.push([]);
+  s.getRange(2, 1, n, 5).getValues().forEach(function (r) {
+    const sku = String(r[0]).trim();
+    if (!sku || /[\t\n]/.test(sku)) return;
+    bcSplit_(r[4]).forEach(function (b) { buckets[miHash_(b)].push(b + '\t' + sku); });
+  });
+  const c = CacheService.getScriptCache();
+  try {
+    for (let i = 0; i < MI_BUCKETS; i += 32) {
+      const obj = {};
+      for (let j = i; j < Math.min(i + 32, MI_BUCKETS); j++) obj['bc' + ver + '_' + j] = buckets[j].length ? buckets[j].join('\n') : '-';
+      c.putAll(obj, 21600);
+    }
+  } catch (e) { return false; }
+  return true;
+}
+function skuFromBarcodeScan_(s, low) {                  // cadangan tanpa cache (lambat, tetap benar)
+  const n = s.getLastRow() - 1;
+  if (n < 1) return null;
+  const vals = s.getRange(2, 1, n, 5).getValues();
+  for (let i = 0; i < vals.length; i++) if (bcSplit_(vals[i][4]).indexOf(low) >= 0) return String(vals[i][0]).trim();
+  return null;
+}
+function skuFromBarcode_(code) {
+  const low = String(code).trim().toLowerCase();
+  if (!low || /[\t\n]/.test(low)) return null;
+  const s = sh_('master');
+  if (s.getLastRow() < 2) return null;
+  const c = CacheService.getScriptCache(), ver = miVer_(s), key = 'bc' + ver + '_' + miHash_(low);
+  let txt = c.get(key);
+  if (txt == null) {
+    if (!buildBarcodeIndex_(s, ver)) return skuFromBarcodeScan_(s, low);
+    txt = c.get(key);
+    if (txt == null) return skuFromBarcodeScan_(s, low);
+  }
+  if (txt === '-') return null;
+  const lines = txt.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const p = lines[i].indexOf('\t');
+    if (p > 0 && lines[i].slice(0, p) === low) return lines[i].slice(p + 1);
+  }
+  return null;
+}
+// Hasil scan → SKU master (SKU persis menang; selain itu cocokkan kolom barcode; tidak ketemu = apa adanya)
+function resolveSku_(code) {
+  const c = String(code === null || code === undefined ? '' : code).trim();
+  if (!c) return c;
+  try {
+    const s = sh_('master'), n = s.getLastRow() - 1;
+    if (n < 1) return c;
+    const rows = masterRows_(s, c);
+    if (rows && rows.length) return c;
+    if (rows === null && s.getRange(2, 1, n, 1).createTextFinder(c).matchEntireCell(true).findAll().length) return c;
+    return skuFromBarcode_(c) || c;
+  } catch (e) { console.error('resolveSku_: ' + e); return c; }
+}
+// Jalankan setelah mengedit sheet master (mis. kolom barcode) langsung di Google Sheet
+function refreshMaster() { bumpMasterVer_(); }
+
+function masterAgg_(sku, vals) {
+  let nama = '', qty = 0;
+  const lok = [];
+  vals.forEach(function (r) {
+    if (!nama) nama = String(r[1]);
+    const l = String(r[2]).trim();
+    if (l && lok.indexOf(l) < 0) lok.push(l);
+    qty += Number(r[3]) || 0;
+  });
+  return { sku: sku, nama: nama, qty_system: qty, lokasi: lok.join(', '), lok: lok };
+}
+
+/* ---------- Mode Itemize + Rak (bandingkan SKU dan rak) ---------- */
+function isRak_(sesi) { return !!(sesi && sesi.mode === 'itemize' && sesi.rak); }
+function normRak_(v) { return String(v === null || v === undefined ? '' : v).trim().toUpperCase(); }
+// Daftar rak system satu SKU (data cache lama hanya punya string "A, B")
+function racksOf_(m) {
+  if (!m) return [];
+  if (m.lok) return m.lok;
+  return String(m.lokasi || '').split(',').map(function (x) { return x.trim(); }).filter(function (x) { return x; });
+}
+// true = rak scan ada di rak system, false = beda, null = rak system kosong (tidak bisa dibandingkan)
+function rakOk_(m, rak) {
+  const list = racksOf_(m).map(normRak_);
+  if (!m || !list.length) return null;
+  return list.indexOf(rak) >= 0;
+}
+function rakInfo_(on, m, rak) {
+  return on ? { rak: true, rak_scan: rak, rak_system: racksOf_(m).join(', '), rak_ok: rakOk_(m, rak) } : {};
+}
+
+// Cari SKU di master (jumlahkan qty jika SKU muncul di beberapa baris/lokasi)
+function findMaster_(sku) {
+  const s = sh_('master'), n = s.getLastRow() - 1;
+  if (n < 1) return null;
+  try {
+    const rows = masterRows_(s, sku);
+    if (rows) {
+      if (!rows.length) return null;
+      const low = String(sku).trim().toLowerCase();
+      const vals = rows.map(function (r) { return s.getRange(r, 1, 1, 4).getValues()[0]; });
+      if (vals.every(function (v) { return String(v[0]).trim().toLowerCase() === low; })) return masterAgg_(sku, vals);
+    }
+  } catch (e) { console.error('masterRows_: ' + e); }
+  const hits = s.getRange(2, 1, n, 1).createTextFinder(sku).matchEntireCell(true).findAll();   // cadangan
+  if (!hits.length) return null;
+  return masterAgg_(sku, hits.map(function (h) { return s.getRange(h.getRow(), 1, 1, 4).getValues()[0]; }));
+}
+
+/* ---------- Cache master per SKU (mempercepat scan beruntun) ----------
+   Hasil pencarian SKU di sheet master disimpan di cache 6 jam. Versi master (MVER) dinaikkan
+   setiap upload data system, sehingga cache lama otomatis tidak terpakai. */
+function masterVer_() { return PropertiesService.getScriptProperties().getProperty('MVER') || '0'; }
+function bumpMasterVer_() { PropertiesService.getScriptProperties().setProperty('MVER', String(Date.now())); }
+function findMasterMany_(skus) {
+  const c = CacheService.getScriptCache(), ver = masterVer_(), out = {}, put = {};
+  const keyOf = function (s) { return ('mk' + ver + '_' + s).slice(0, 240); };
+  const set = {}; skus.forEach(function (s) { set[s] = 1; });
+  const uniq = Object.keys(set);
+  const got = uniq.length ? c.getAll(uniq.map(keyOf)) : {};
+  uniq.forEach(function (s) {
+    const hit = got[keyOf(s)];
+    if (hit != null) { out[s] = hit === '-' ? null : JSON.parse(hit); return; }
+    const m = findMaster_(s);
+    out[s] = m; put[keyOf(s)] = m ? JSON.stringify(m) : '-';
+  });
+  try { if (Object.keys(put).length) c.putAll(put, 21600); } catch (e) {}
+  return out;
+}
+
+// Info sesi dari cache (5 menit); dihapus saat sesi ditutup
+function getSesiFast_(id) {
+  const c = CacheService.getScriptCache(), k = 'sesi_' + id, hit = c.get(k);
+  if (hit) return JSON.parse(hit);
+  const s = getSesi_(id);
+  if (s) c.put(k, JSON.stringify(s), 300);
+  return s;
+}
+function markDirty_(sesiId) { CacheService.getScriptCache().put('dirty_' + sesiId, '1', 21600); }
+
+// Cari baris scan_log milik satu SKU di satu sesi tanpa membaca seluruh sheet (pakai TextFinder)
+function skuLog_(log, sesiId, sku) {
+  const n = log.getLastRow() - 1;
+  if (n < 1) return [];
+  const out = [];
+  log.getRange(2, 3, n, 1).createTextFinder(sku).matchEntireCell(true).findAll().forEach(function (h) {
+    const row = h.getRow(), v = log.getRange(row, 1, 1, 9).getValues()[0];
+    if (String(v[1]) === sesiId && String(v[2]) === sku) out.push({ row: row, v: v });
+  });
+  return out;
+}
+function sumFisik_(sesiId, sku) {
+  return skuLog_(sh_('scan_log'), sesiId, sku).reduce(function (t, x) { return x.v[7] === 'valid' ? t + (Number(x.v[3]) || 0) : t; }, 0);
+}
+function adaValid_(sesiId, sku) {
+  return skuLog_(sh_('scan_log'), sesiId, sku).some(function (x) { return x.v[7] === 'valid'; });
+}
+
+function isDuplicate_(sheet, scanId) {
+  const n = sheet.getLastRow() - 1;
+  if (n < 1) return false;
+  const from = Math.max(2, sheet.getLastRow() - 299);
+  const ids = sheet.getRange(from, 1, sheet.getLastRow() - from + 1, 1).getValues();
+  return ids.some(function (r) { return String(r[0]) === scanId; });
+}
+
+/* ---------- Skema lama (sheet sesi belum punya kolom mode) ---------- */
+function ensureSchema_() {
+  const sesi = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('sesi');
+  if (sesi && sesi.getRange(1, 6).getValue() === '') {
+    sesi.getRange(1, 6).setValue('mode').setFontWeight('bold').setBackground('#FFD43B');
+  }
+  if (sesi && sesi.getRange(1, 7).getValue() === '') {
+    sesi.getRange(1, 7).setValue('rak').setFontWeight('bold').setBackground('#FFD43B');
+  }
+}
+
+/* ---------- Tulis baris ke sheet (dengan format teks agar barcode tidak jadi angka) ---------- */
+function appendRows_(sh, ncol, rows, textCols) {
+  if (!rows.length) return;
+  const start = Math.max(sh.getLastRow(), 1) + 1;
+  if (sh.getMaxRows() < start + rows.length - 1) sh.insertRowsAfter(sh.getMaxRows(), start + rows.length - 1 - sh.getMaxRows());
+  textCols.forEach(function (c) { sh.getRange(start, c, rows.length, 1).setNumberFormat('@'); });
+  sh.getRange(start, 1, rows.length, ncol).setValues(rows);
+}
+function rewrite_(sh, ncol, rows, textCols) {
+  const n = sh.getLastRow() - 1;
+  if (n > 0) sh.getRange(2, 1, n, ncol).clearContent();
+  appendRows_(sh, ncol, rows, textCols);
+}
+
+/* ---------- Recycle bin ---------- */
+function binSheet_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sh = ss.getSheetByName('recycle_bin');
+  if (!sh) {
+    sh = ss.insertSheet('recycle_bin');
+    const h = HEADERS.recycle_bin;
+    sh.getRange(1, 1, 1, h.length).setValues([h]).setFontWeight('bold').setBackground('#FFD43B');
+    sh.setFrozenRows(1);
+    TEXT_COLS.recycle_bin.forEach(function (c) { sh.getRange(1, c, sh.getMaxRows(), 1).setNumberFormat('@'); });
+  }
+  return sh;
+}
+function binRows_() {
+  const s = binSheet_(), n = s.getLastRow() - 1;
+  return n > 0 ? s.getRange(2, 1, n, 12).getValues() : [];
+}
+function uniqValid_(rows, statusIdx, skuIdx) {
+  const set = {};
+  rows.forEach(function (r) { if (r[statusIdx] === 'valid') set[String(r[skuIdx])] = 1; });
+  return Object.keys(set).length;
+}
+function binId_() { return 'RST-' + Utilities.formatDate(new Date(), TZ, 'yyyyMMdd-HHmmss'); }
+
+/* ---------- Sheet hasil scan (otomatis, satu sheet per sesi) ---------- */
+const HASIL_HEADERS = {
+  opname:  ['sku', 'nama_barang', 'lokasi', 'qty_system', 'qty_fisik', 'selisih', 'status', 'petugas', 'waktu_scan'],
+  itemize: ['sku', 'nama_barang', 'status', 'petugas', 'waktu_scan'],
+  itemize_rak: ['sku', 'nama_barang', 'rak_system', 'rak_scan', 'status', 'petugas', 'waktu_scan']
+};
+const HASIL_STATUS_COL = { opname: 7, itemize: 3, itemize_rak: 5 };
+function hasilKey_(sesi) { return isRak_(sesi) ? 'itemize_rak' : (sesi.mode === 'itemize' ? 'itemize' : 'opname'); }
+const STATUS_WARNA = {
+  'Sesuai': '#D9F2E6', 'Sudah di-scan': '#D9F2E6', 'Kurang': '#F9D6D3', 'Lebih': '#FCE8C3',
+  'Belum di-scan': '#E6E9ED', 'Tidak ada di system': '#E4DBF5',
+  'Diluar system': '#FCE8C3', 'SKU tidak ada di system': '#E4DBF5',
+  'Rak sesuai': '#D9F2E6', 'Rak berbeda': '#F9D6D3'
+};
+
+// Sesi baru: ID sesi = nama output (mis. STOCK TAKE_JW5006_CGAR_20261114_153045). Sesi lama (OPN-/ITM-) tetap "Hasil <ID>".
+function hasilName_(sesiId) {
+  if (/^(OPN|ITM)-/.test(sesiId)) return 'Hasil ' + sesiId;
+  return String(sesiId).replace(/[\\\/?*\[\]:]/g, '').slice(0, 100);
+}
+
+/* ---------- Data toko (kode & nama) ---------- */
+function cleanPart_(v, max) { return String(v || '').replace(/[\\\/\?\*\[\]:'"]/g, '').replace(/\s+/g, ' ').trim().slice(0, max); }
+function getToko_() {
+  const p = PropertiesService.getScriptProperties();
+  return { kode: p.getProperty('TOKO_KODE') || '', nama: p.getProperty('TOKO_NAMA') || '' };
+}
+
+/* ---------- Daftar SKU master (cache 6 jam, dihapus saat upload master) ----------
+   pos = true  -> hanya SKU yang total qty system-nya > 0 (mode itemize: barang yang memang ada stok di toko ini)
+   pos = false -> semua SKU di master (mode opname) */
+function masterSkus_(pos) {
+  const P = pos ? 'mskp_' : 'msk_';
+  const c = CacheService.getScriptCache(), cnt = c.get(P + 'n');
+  if (cnt !== null) {
+    const keys = [];
+    for (let i = 0; i < Number(cnt); i++) keys.push(P + i);
+    const got = keys.length ? c.getAll(keys) : {};
+    if (keys.every(function (k) { return got[k] != null; })) {
+      const set = {};
+      keys.forEach(function (k) { got[k].split('\n').forEach(function (x) { if (x) set[x] = 1; }); });
+      return set;
+    }
+  }
+  const sh = sh_('master'), n = sh.getLastRow() - 1, sum = {}, set = {};
+  if (n > 0) sh.getRange(2, 1, n, 4).getValues().forEach(function (r) {
+    const k = String(r[0]).trim();
+    if (k) sum[k] = (sum[k] || 0) + (Number(r[3]) || 0);     // SKU yang sama di beberapa baris/lokasi dijumlahkan
+  });
+  Object.keys(sum).forEach(function (k) { if (!pos || sum[k] > 0) set[k] = 1; });
+  const shards = []; let cur = [], len = 0;
+  Object.keys(set).forEach(function (k) {
+    if (len + k.length + 1 > 90000) { shards.push(cur.join('\n')); cur = []; len = 0; }
+    cur.push(k); len += k.length + 1;
+  });
+  if (cur.length) shards.push(cur.join('\n'));
+  try {
+    const obj = {}; obj[P + 'n'] = String(shards.length);
+    shards.forEach(function (x, i) { obj[P + i] = x; });
+    c.putAll(obj, 21600);
+  } catch (e) {}
+  return set;
+}
+// Bentuk ringkas hasil rekap (hemat ukuran respons pada master besar). fmt 'n' = [sku,nama,qty_system,status];
+// fmt 'a' = semua kolom sebagai array; selain itu objek penuh seperti semula. Status dikirim sebagai nomor urut STATUS_LIST.
+const STATUS_LIST = ['Sesuai', 'Kurang', 'Lebih', 'Belum di-scan', 'Sudah di-scan', 'Tidak ada di system', 'Diluar system', 'SKU tidak ada di system', 'Rak sesuai', 'Rak berbeda'];
+function rekapOut_(rows, fmt) {
+  if (fmt === 'n') return rows.map(function (r) { return [r.sku, r.nama, r.qty_system, STATUS_LIST.indexOf(r.status)]; });
+  if (fmt === 'a') return rows.map(function (r) { return [r.sku, r.nama, r.lokasi, r.qty_system, r.qty_fisik, r.selisih, STATUS_LIST.indexOf(r.status), r.petugas, r.waktu, r.rak_scan || '']; });
+  return rows;
+}
+function modeOf_(sesi) { return sesi.mode === 'itemize' ? 'itemize' : 'opname'; }
+
+function statusOf_(mode, inMaster, scanned, sys, fisik) {
+  if (mode === 'itemize') {
+    // Itemize: scan tidak ada di master = "SKU tidak ada di system"; ada di master tetapi qty system <= 0 = "Diluar system";
+    // qty system > 0 = "Sudah di-scan"
+    if (!inMaster) return 'SKU tidak ada di system';
+    if (!scanned) return 'Belum di-scan';
+    return sys > 0 ? 'Sudah di-scan' : 'Diluar system';
+  }
+  if (!inMaster) return 'Tidak ada di system';
+  if (!scanned) return 'Belum di-scan';
+  const d = fisik - sys;
+  return d === 0 ? 'Sesuai' : d < 0 ? 'Kurang' : 'Lebih';
+}
+
+// Itemize + Rak: SKU harus ada di system DAN rak scan harus salah satu rak system SKU itu
+function statusRak_(inMaster, scanned, sys, sysRacks, scanRacks) {
+  if (!inMaster) return 'SKU tidak ada di system';
+  if (!scanned) return 'Belum di-scan';
+  if (!(sys > 0)) return 'Diluar system';
+  const ok = sysRacks.map(normRak_);
+  if (!ok.length) return 'Sudah di-scan';                         // rak system tidak diisi: tidak bisa dibandingkan
+  return scanRacks.every(function (x) { return ok.indexOf(normRak_(x)) >= 0; }) ? 'Rak sesuai' : 'Rak berbeda';
+}
+
+function hasilRow_(key, r) {
+  if (key === 'itemize_rak') return [r.sku, r.nama, r.lokasi, r.rak_scan, r.status, r.petugas, r.waktu];
+  return key === 'itemize'
+    ? [r.sku, r.nama, r.status, r.petugas, r.waktu]
+    : [r.sku, r.nama, r.lokasi, r.qty_system, r.qty_fisik, r.selisih, r.status, r.petugas, r.waktu];
+}
+
+// Seluruh baris hasil: SKU master (itemize: hanya yang qty system > 0 bila belum discan) + SKU yang discan + SKU yang discan tapi tidak ada di master
+function rekapFull_(sesi) {
+  const mode = modeOf_(sesi);
+  const master = {}, order = [];
+  rows_('master').forEach(function (r) {
+    const sku = String(r[0]).trim();
+    if (!sku) return;
+    if (!master[sku]) { master[sku] = { nama: String(r[1]), lok: [], sys: 0 }; order.push(sku); }
+    const l = String(r[2]).trim();
+    if (l && master[sku].lok.indexOf(l) < 0) master[sku].lok.push(l);
+    master[sku].sys += Number(r[3]) || 0;
+  });
+  const rakMode = isRak_(sesi), fisik = {}, last = {}, racks = {};
+  rows_('scan_log').forEach(function (r) {
+    if (String(r[1]) === sesi.id && r[7] === 'valid') {
+      const sku = String(r[2]);
+      if (rakMode) {
+        const rk = String(r[4]).trim();
+        racks[sku] = racks[sku] || [];
+        if (rk && rk !== '-' && racks[sku].map(normRak_).indexOf(normRak_(rk)) < 0) racks[sku].push(rk);
+      }
+      fisik[sku] = (fisik[sku] || 0) + (Number(r[3]) || 0);
+      last[sku] = { lokasi: String(r[4]), petugas: String(r[5]), waktu: String(r[6]) };
+    }
+  });
+  Object.keys(fisik).forEach(function (sku) { if (!master[sku]) order.push(sku); });
+
+  const hasil = order.map(function (sku) {
+    const m = master[sku], scanned = (sku in fisik), f = fisik[sku] || 0, sys = m ? m.sys : 0, l = last[sku];
+    return {
+      sku: sku,
+      nama: m ? m.nama : '(Tidak ada di system)',
+      lokasi: m ? m.lok.join(', ') : (l ? l.lokasi : ''),
+      qty_system: sys, qty_fisik: f, selisih: f - sys,
+      status: rakMode ? statusRak_(!!m, scanned, sys, m ? m.lok : [], racks[sku] || []) : statusOf_(mode, !!m, scanned, sys, f),
+      rak_scan: rakMode ? (racks[sku] || []).join(', ') : '',
+      petugas: l ? l.petugas : '', waktu: l ? l.waktu : ''
+    };
+  });
+  // Itemize: "belum di-scan" hanya untuk SKU yang qty system-nya > 0. SKU qty 0 yang tidak discan tidak ditampilkan
+  // (tiap toko punya qty berbeda). Jika SKU qty 0 ternyata discan, tetap muncul sebagai "Diluar system".
+  return mode === 'itemize' ? hasil.filter(function (r) { return r.status !== 'Belum di-scan' || r.qty_system > 0; }) : hasil;
+}
+
+// Tulis ulang seluruh sheet hasil sesi ini
+function writeHasil_(sesi) {
+  const dl = LockService.getDocumentLock();     // kunci terpisah dari kunci scan, jadi tidak menghambat scan
+  dl.waitLock(30000);
+  try { return writeHasilNow_(sesi); } finally { dl.releaseLock(); }
+}
+function writeHasilNow_(sesi) {
+  const key = hasilKey_(sesi), head = HASIL_HEADERS[key], nc = head.length, sc = HASIL_STATUS_COL[key];
+  const ss = SpreadsheetApp.getActiveSpreadsheet(), name = hasilName_(sesi.id);
+  const rows = rekapFull_(sesi);
+  let sh = ss.getSheetByName(name);
+  if (!sh) sh = ss.insertSheet(name);
+  sh.clear();
+  const n = rows.length;
+  if (sh.getMaxRows() < n + 1) sh.insertRowsAfter(sh.getMaxRows(), n + 1 - sh.getMaxRows());
+  sh.getRange(1, 1, sh.getMaxRows(), 1).setNumberFormat('@');
+  sh.getRange(1, nc, sh.getMaxRows(), 1).setNumberFormat('@');
+  sh.getRange(1, 1, 1, nc).setValues([head]).setFontWeight('bold').setBackground('#FFD43B');
+  sh.setFrozenRows(1);
+  if (n) {
+    sh.getRange(2, 1, n, nc).setValues(rows.map(function (r) { return hasilRow_(key, r); }));
+    sh.getRange(2, sc, n, 1).setBackgrounds(rows.map(function (r) { return [STATUS_WARNA[r.status] || '#FFFFFF']; }));
+  }
+  return { sheet: name, baris: n };
+}
+
+/* ---------- Stock Balance Check: progres rak bersama + scan langsung ke GSheet ---------- */
+// Sheet dibuat otomatis saat pertama dipakai (tidak perlu menjalankan setupSheets lagi).
+const RAK_HDR = ['rak', 'status', 'petugas', 'jml_sku', 'jml_qty', 'target_sku', 'diperbarui', 'catatan'];
+const BC_HDR  = ['scan_id', 'waktu', 'rak', 'sku', 'nama', 'qty_scan', 'qty_system', 'petugas', 'perangkat', 'selisih', 'diedit'];
+const RAK_STATUS = ['belum', 'proses', 'selesai', 'lewat'];
+function sheetAuto_(name, hdr, textCols) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sh = ss.getSheetByName(name);
+  if (!sh) {
+    sh = ss.insertSheet(name);
+    sh.getRange(1, 1, 1, hdr.length).setValues([hdr]).setFontWeight('bold').setBackground('#FFD43B');
+    sh.setFrozenRows(1);
+    textCols.forEach(function (c) { sh.getRange(1, c, sh.getMaxRows(), 1).setNumberFormat('@'); });
+  }
+  return sh;
+}
+const SEL_HDR = ['rak', 'jenis', 'sku', 'nama', 'qty_sistem', 'qty_hitung', 'selisih', 'petugas', 'diperbarui'];
+function selSh_() { return sheetAuto_('rak_selisih', SEL_HDR, [1, 3]); }
+function rakSession_() { return PropertiesService.getScriptProperties().getProperty('rak_session') || '0'; }
+function rakSh_() { return sheetAuto_('rak_target', RAK_HDR, [1]); }
+function bcSh_()  {
+  const sh = sheetAuto_('bc_scan', BC_HDR, [1, 3, 4]);
+  // sheet lama (tanpa kolom selisih / diedit): tambahkan header + isi selisih baris lama
+  if (String(sh.getRange(1, 10).getValue()) !== 'selisih') {
+    sh.getRange(1, 10, 1, 2).setValues([['selisih', 'diedit']]).setFontWeight('bold').setBackground('#FFD43B');
+    const n = sh.getLastRow() - 1;
+    if (n > 0) {
+      const v = sh.getRange(2, 6, n, 2).getValues().map(function (r) { return [(Number(r[0]) || 0) - (Number(r[1]) || 0)]; });
+      sh.getRange(2, 10, n, 1).setValues(v);
+    }
+  }
+  return sh;
+}
+// Hitung ulang jml_sku / jml_qty di rak_target (tanpa mengubah status) untuk rak yang disebut.
+function rakRefreshCounts_(raks) {
+  if (!raks.length) return;
+  const cnt = rakRecount_(raks), sh = rakSh_(), rows = rakRows_(), w = now_();
+  rows.forEach(function (r, i) {
+    const k = normRak_(r[0]); if (raks.indexOf(k) < 0) return;
+    sh.getRange(i + 2, 4, 1, 2).setValues([[Object.keys(cnt.sku[k] || {}).length, cnt.qty[k] || 0]]);
+    sh.getRange(i + 2, 7).setValue(w);
+  });
+}
+function rakRows_() {
+  const sh = rakSh_(), n = sh.getLastRow() - 1;
+  return n > 0 ? sh.getRange(2, 1, n, RAK_HDR.length).getValues() : [];
+}
+function rakOut_(r) {
+  return { rak: String(r[0]), status: String(r[1] || 'belum'), petugas: String(r[2] || ''), jml_sku: Number(r[3]) || 0,
+           jml_qty: Number(r[4]) || 0, target_sku: Number(r[5]) || 0, diperbarui: String(r[6] || ''), catatan: String(r[7] || '') };
+}
+// Hitung ulang jumlah SKU unik & total qty per rak dari bc_scan (hanya rak yang disebut).
+function rakRecount_(raks) {
+  const want = {}; raks.forEach(function (r) { want[r] = 1; });
+  const bc = bcSh_(), n = bc.getLastRow() - 1;
+  const sku = {}, qty = {};
+  if (n > 0) bc.getRange(2, 3, n, 4).getValues().forEach(function (r) {      // kolom 3..6: rak, sku, nama, qty_scan
+    const k = normRak_(r[0]); if (!want[k]) return;
+    (sku[k] = sku[k] || {})[String(r[1])] = 1;
+    qty[k] = (qty[k] || 0) + (Number(r[3]) || 0);
+  });
+  return { sku: sku, qty: qty };
+}
+
+/* ---------- Aksi ---------- */
+const ACTIONS = {
+  login: function (req, user) { return user; },
+
+  listSesi: function () {
+    return rows_('sesi').map(function (r) {
+      const it = String(r[5] || '').toLowerCase() === 'itemize';
+      return { sesi_id: String(r[0]), nama_sesi: String(r[1]), status: String(r[2]), mode: it ? 'itemize' : 'opname', rak: it && String(r[6] || '').toLowerCase() === 'ya' };
+    }).reverse();
+  },
+
+  createSesi: function (req, user) {
+    requireAdmin_(user);
+    const nama = String(req.nama || '').trim();
+    if (!nama) throw new Error('Nama sesi wajib diisi');
+    const modeRaw = String(req.mode || '').toLowerCase();
+    const rak = modeRaw === 'itemize_rak';                                   // Itemize + cek rak
+    const mode = (modeRaw === 'itemize' || rak) ? 'itemize' : 'opname';
+    ensureSchema_();
+    const toko = getToko_();
+    if (!toko.kode || !toko.nama) throw new Error('Isi kode toko dan nama toko dulu di menu Admin');
+    const id = (mode === 'itemize' ? (rak ? 'ITEMIZE RAK' : 'ITEMIZE') : 'STOCK TAKE') + '_' + toko.kode + '_' + toko.nama + '_' + Utilities.formatDate(new Date(), TZ, 'yyyyMMdd_HHmmss');
+    sh_('sesi').appendRow([id, nama, 'aktif', user.nama, now_(), mode, rak ? 'ya' : '']);
+    try { writeHasil_({ id: id, nama: nama, status: 'aktif', mode: mode, rak: rak }); } catch (err) { console.error('writeHasil_: ' + err); }
+    return { sesi_id: id, sheet: hasilName_(id), mode: mode, rak: rak };
+  },
+
+  closeSesi: function (req, user) {
+    requireAdmin_(user);
+    const sesi = getSesi_(req.sesi_id);
+    if (!sesi) throw new Error('Sesi tidak ditemukan');
+    sh_('sesi').getRange(sesi.row, 3).setValue('selesai');
+    CacheService.getScriptCache().remove('sesi_' + sesi.id);
+    const lock = LockService.getScriptLock();
+    lock.waitLock(30000);
+    try { writeHasil_(sesi); } finally { lock.releaseLock(); }   // hasil akhir ditulis ulang penuh
+    return { ok: true };
+  },
+
+  // Tulis ulang penuh sheet hasil (mis. setelah data system diupload ulang)
+  // Tulis ulang sheet hasil hanya jika ada scan baru sejak sinkron terakhir (atau force)
+  syncHasil: function (req) {
+    const sesi = getSesi_(req.sesi_id);
+    if (!sesi) throw new Error('Sesi tidak ditemukan');
+    const c = CacheService.getScriptCache(), k = 'dirty_' + sesi.id;
+    if (!req.force && !c.get(k)) return { dilewati: true };
+    // Master besar: menulis ulang seluruh sheet hasil butuh puluhan detik, jadi dibatasi paling sering sekali per 90 detik.
+    // Tanda "dirty" tetap menyala; klien diminta mencoba lagi setelah jeda (tertunda). Hasil akhir sesi & force tetap ditulis penuh.
+    const lk = 'hlast_' + sesi.id;
+    if (!req.force && sh_('master').getLastRow() > 20000) {
+      const gap = Date.now() - Number(c.get(lk) || 0);
+      if (gap < 90000) return { dilewati: true, tertunda: true, tunggu: Math.ceil((90000 - gap) / 1000) };
+    }
+    c.remove(k);
+    const res = writeHasil_(sesi);
+    try { c.put(lk, String(Date.now()), 21600); } catch (e) {}
+    return res;
+  },
+
+  uploadMaster: function (req, user) {
+    requireAdmin_(user);
+    const lock = LockService.getScriptLock();
+    lock.waitLock(30000);
+    try {
+      const s = sh_('master');
+      // ★ Barcode: bila file yang diupload TIDAK punya kolom barcode (req.hasBarcode kosong, mis. upload dari Data 02),
+      //   barcode yang sudah ada dipertahankan per SKU lewat sheet bantu "barcode_keep".
+      const ss = SpreadsheetApp.getActiveSpreadsheet();
+      let keep = ss.getSheetByName('barcode_keep');
+      if (!req.append) {
+        const n = s.getLastRow() - 1;
+        if (n > 0) {
+          if (!req.hasBarcode) {
+            const old = s.getRange(2, 1, n, 5).getValues().filter(function (r) { return String(r[0]).trim() && String(r[4]).trim(); })
+              .map(function (r) { return [String(r[0]).trim(), String(r[4]).trim()]; });
+            if (!keep) keep = ss.insertSheet('barcode_keep');
+            keep.clear();
+            keep.getRange(1, 1, 1, 2).setValues([['sku', 'barcode']]);
+            keep.getRange(1, 1, keep.getMaxRows(), 2).setNumberFormat('@');
+            if (old.length) keep.getRange(2, 1, old.length, 2).setValues(old);
+          } else if (keep) keep.clear();
+          s.getRange(2, 1, n, 5).clearContent();
+        } else if (keep) keep.clear();
+      }
+      let keepMap = null;
+      if (!req.hasBarcode && keep && keep.getLastRow() > 1) {
+        keepMap = {};
+        keep.getRange(2, 1, keep.getLastRow() - 1, 2).getValues().forEach(function (r) { keepMap[String(r[0]).trim().toLowerCase()] = String(r[1]).trim(); });
+      }
+      const data = (req.rows || []).map(function (r) {
+        const sku = String(r[0] || '').trim();
+        let bc = String(r[4] === null || r[4] === undefined ? '' : r[4]).trim();
+        if (!bc && keepMap) bc = keepMap[sku.toLowerCase()] || '';
+        return [sku, String(r[1] || '').trim(), String(r[2] || '').trim(), Number(r[3]) || 0, bc];
+      }).filter(function (r) { return r[0]; });
+      if (data.length) s.getRange(Math.max(s.getLastRow(), 1) + 1, 1, data.length, 5).setValues(data);
+      CacheService.getScriptCache().removeAll(['msk_n', 'mskp_n']);
+      bumpMasterVer_();                              // cache master per SKU & indeks barcode jadi kedaluwarsa
+      return { masuk: data.length };
+    } finally { lock.releaseLock(); }
+  },
+
+  // Reset & Import Qty System (transaksi dengan rollback):
+  //  1) semua qty_system di sheet master di-nol-kan, 2) qty diisi dari file (sku, qty system).
+  // Kedua langkah dihitung di memori lalu ditulis ke kolom qty_system dalam SATU penulisan di bawah kunci,
+  // dibaca ulang untuk verifikasi. Bila gagal / hasil tidak cocok, qty lama dipulihkan otomatis (rollback).
+  // Nama, SKU, dan lokasi di master tidak diubah. SKU yang sama di banyak baris: qty ditaruh di baris pertama, baris lain 0.
+  resetImportQty: function (req, user) {
+    requireAdmin_(user);
+    if (String(req.confirm || '') !== 'RESET') throw new Error('Konfirmasi RESET tidak valid');
+    const want = {}, nameOf = {};
+    let barisFile = 0, qtyTidakValid = 0;
+    (req.rows || []).forEach(function (r) {
+      const sku = String(r[0] === null || r[0] === undefined ? '' : r[0]).trim();
+      if (!sku) return;
+      const q = Number(r[1]);
+      if (!isFinite(q)) { qtyTidakValid++; return; }
+      const low = sku.toLowerCase();
+      want[low] = (want[low] || 0) + q;            // SKU kembar di file dijumlahkan
+      if (!nameOf[low]) nameOf[low] = sku;
+      barisFile++;
+    });
+    const skuFile = Object.keys(want);
+    if (!skuFile.length) throw new Error('File tidak berisi data SKU yang valid. Tidak ada yang diubah.');
+
+    const lock = LockService.getScriptLock();
+    lock.waitLock(30000);
+    try {
+      const s = sh_('master'), n = s.getLastRow() - 1;
+      if (n < 1) throw new Error('Sheet master masih kosong. Upload data system dulu.');
+      const vals = s.getRange(2, 1, n, 4).getValues();
+      const oldQty = vals.map(function (r) { return [r[3]]; });          // cadangan qty lama (untuk rollback)
+      const seen = {};
+      let diperbarui = 0, dinolkan = 0, totalQty = 0;
+      const newQty = vals.map(function (r, i) {
+        const low = String(r[0]).trim().toLowerCase();
+        let v = 0;
+        if (low && want[low] !== undefined && !seen[low]) { seen[low] = 1; v = want[low]; diperbarui++; totalQty += v; }
+        if (v === 0 && (Number(r[3]) || 0) !== 0) dinolkan++;
+        return [v];
+      });
+      const tidakAda = skuFile.filter(function (k) { return !seen[k]; }).map(function (k) { return nameOf[k]; });
+
+      const rng = s.getRange(2, 4, n, 1);
+      try {
+        rng.setValues(newQty);
+        SpreadsheetApp.flush();
+        const cek = rng.getValues();
+        for (let i = 0; i < n; i++) if (Number(cek[i][0]) !== newQty[i][0]) throw new Error('verifikasi baris ' + (i + 2) + ' tidak cocok');
+      } catch (err) {
+        try { rng.setValues(oldQty); SpreadsheetApp.flush(); }
+        catch (err2) { throw new Error('Import gagal DAN rollback gagal (' + err2.message + '). Periksa kolom qty_system di sheet master (Riwayat versi Google Sheet bisa dipakai untuk memulihkan).'); }
+        throw new Error('Import gagal, qty system lama sudah dikembalikan (rollback). Penyebab: ' + (err.message || err));
+      }
+
+      CacheService.getScriptCache().removeAll(['msk_n', 'mskp_n']);
+      bumpMasterVer_();                                                    // cache master per SKU jadi kedaluwarsa
+      return {
+        baris_master: n, baris_file: barisFile, sku_file: skuFile.length, diperbarui: diperbarui,
+        dinolkan: dinolkan, total_qty: totalQty, tidak_ada_di_master: tidakAda.length,
+        contoh_tidak_ada: tidakAda.slice(0, 20), qty_tidak_valid: qtyTidakValid
+      };
+    } finally { lock.releaseLock(); }
+  },
+
+  // ---- Kelola user (menu Admin): tidak perlu lagi edit sheet "users" manual ----
+  listUsers: function (req, user) {
+    requireAdmin_(user);
+    return rows_('users').filter(function (r) { return String(r[1]).trim(); }).map(function (r) {
+      return { nama: String(r[0]), pin: String(r[1]).trim(), role: String(r[2]).toLowerCase() === 'admin' ? 'admin' : 'petugas' };
+    });
+  },
+
+  addUser: function (req, user) {
+    requireAdmin_(user);
+    const nama = cleanPart_(req.nama, 40), pin = String(req.pinBaru !== undefined ? req.pinBaru : '').trim();   // req.pin = PIN login admin (autentikasi), PIN user baru = req.pinBaru
+    const role = String(req.role || '').toLowerCase() === 'admin' ? 'admin' : 'petugas';
+    if (!nama) throw new Error('Nama user wajib diisi');
+    if (!pinOk_(pin)) throw new Error('PIN minimal 4 karakter dan tanpa spasi (boleh huruf saja, angka saja, atau campuran)');
+    const lock = LockService.getScriptLock();
+    lock.waitLock(30000);
+    try {
+      const rows = rows_('users');
+      rows.forEach(function (r) {
+        if (String(r[0]).trim().toLowerCase() === nama.toLowerCase()) throw new Error('Nama "' + nama + '" sudah dipakai');
+        if (String(r[1]).trim() === pin) throw new Error('PIN sudah dipakai user lain, pilih PIN berbeda');
+      });
+      appendRows_(sh_('users'), 3, [[nama, pin, role]], TEXT_COLS.users);
+      CacheService.getScriptCache().remove('users_v1');
+      return { nama: nama, role: role };
+    } finally { lock.releaseLock(); }
+  },
+
+  // Ganti PIN dan/atau role satu user (kunci: nama)
+  updateUser: function (req, user) {
+    requireAdmin_(user);
+    const nama = String(req.nama || '').trim().toLowerCase();
+    const lock = LockService.getScriptLock();
+    lock.waitLock(30000);
+    try {
+      const rows = rows_('users'), i = rows.findIndex(function (r) { return String(r[0]).trim().toLowerCase() === nama; });
+      if (i < 0) throw new Error('User tidak ditemukan');
+      const sh = sh_('users'), cur = rows[i];
+      let pin = String(cur[1]).trim(), role = String(cur[2]).toLowerCase() === 'admin' ? 'admin' : 'petugas';
+      if (req.pinBaru !== undefined && req.pinBaru !== null && String(req.pinBaru).trim() !== '') {
+        pin = String(req.pinBaru).trim();
+        if (!pinOk_(pin)) throw new Error('PIN minimal 4 karakter dan tanpa spasi (boleh huruf saja, angka saja, atau campuran)');
+        if (rows.some(function (r, k) { return k !== i && String(r[1]).trim() === pin; })) throw new Error('PIN sudah dipakai user lain');
+      }
+      if (req.role) {
+        role = String(req.role).toLowerCase() === 'admin' ? 'admin' : 'petugas';
+        if (role !== 'admin' && String(cur[2]).toLowerCase() === 'admin' &&
+            rows.filter(function (r) { return String(r[2]).toLowerCase() === 'admin' && String(r[1]).trim(); }).length < 2)
+          throw new Error('Tidak bisa menurunkan admin terakhir');
+      }
+      sh.getRange(i + 2, 2, 1, 2).setNumberFormat('@').setValues([[pin, role]]);
+      CacheService.getScriptCache().remove('users_v1');
+      return { nama: String(cur[0]), role: role };
+    } finally { lock.releaseLock(); }
+  },
+
+  deleteUser: function (req, user) {
+    requireAdmin_(user);
+    const nama = String(req.nama || '').trim().toLowerCase();
+    if (nama === String(user.nama).trim().toLowerCase()) throw new Error('Tidak bisa menghapus akun yang sedang dipakai');
+    const lock = LockService.getScriptLock();
+    lock.waitLock(30000);
+    try {
+      const rows = rows_('users'), i = rows.findIndex(function (r) { return String(r[0]).trim().toLowerCase() === nama; });
+      if (i < 0) throw new Error('User tidak ditemukan');
+      if (String(rows[i][2]).toLowerCase() === 'admin' &&
+          rows.filter(function (r) { return String(r[2]).toLowerCase() === 'admin' && String(r[1]).trim(); }).length < 2)
+        throw new Error('Tidak bisa menghapus admin terakhir');
+      sh_('users').deleteRow(i + 2);
+      CacheService.getScriptCache().remove('users_v1');
+      return { nama: String(rows[i][0]) };
+    } finally { lock.releaseLock(); }
+  },
+
+  scan: function (req, user) {
+    const scannedIn = String(req.sku || '').trim();
+    const sku = resolveSku_(scannedIn);              // ★ barcode → SKU
+    if (!sku) throw new Error('SKU kosong');
+    const sesi = getSesiFast_(req.sesi_id);
+    if (!sesi) throw new Error('Sesi tidak ditemukan');
+    if (sesi.status !== 'aktif') throw new Error('Sesi sudah selesai, scan tidak bisa ditambah');
+    const item = sesi.mode === 'itemize', rakMode = isRak_(sesi), rak = rakMode ? normRak_(req.lokasi) : '';
+    if (rakMode && (!rak || rak === '-')) throw new Error('Rak / lokasi wajib diisi di mode Itemize + Rak');
+    const m = findMaster_(sku);                     // baca master di luar kunci supaya kunci cepat dilepas
+
+    const lock = LockService.getScriptLock();
+    lock.waitLock(30000);
+    try {
+      const log = sh_('scan_log');
+      const id = String(req.scan_id || Utilities.getUuid());
+      let baru = isDuplicate_(log, id), total;      // kiriman ulang dari antrean offline
+      if (baru) total = sumFisik_(sesi.id, sku);
+      else {
+        const valid = skuLog_(log, sesi.id, sku).filter(function (x) { return x.v[7] === 'valid' && (!rakMode || normRak_(x.v[4]) === rak); });   // mode rak: SKU sama di rak lain dicatat terpisah
+        if (valid.length) total = valid.reduce(function (t, x) { return t + (Number(x.v[3]) || 0); }, 0);
+        else {                                       // SKU baru di sesi ini: simpan otomatis
+          const qty = item ? 1 : (m ? m.qty_system : 1);
+          log.appendRow([id, sesi.id, sku, qty, rakMode ? rak : (item ? '-' : String(req.lokasi || '-')), user.nama, now_(), 'valid', 'scan']);
+          baru = true; total = qty;
+        }
+      }
+      if (baru) markDirty_(sesi.id);                 // sheet hasil diperbarui terpisah (syncHasil), tidak menahan scan
+      return Object.assign({
+        sku: sku,
+        barcode: scannedIn !== sku ? scannedIn : '',
+        nama: m ? m.nama : '(Tidak ada di system)',
+        ada_di_master: !!m,
+        qty_system: m ? m.qty_system : 0,
+        total_fisik: total,
+        baru: baru,
+        mode: sesi.mode
+      }, rakInfo_(rakMode, m, rak));
+    } finally { lock.releaseLock(); }
+  },
+
+  // Kirim banyak scan sekaligus (scan beruntun): satu kunci, satu pembacaan scan_log, satu penulisan.
+  // Jawaban berisi satu hasil per scan, dengan bentuk sama seperti aksi "scan".
+  scanBatch: function (req, user) {
+    const items = (req.items || []).slice(0, 40), results = [];
+    if (!items.length) return { results: results };
+    const sesi = getSesiFast_(req.sesi_id);
+    if (!sesi) throw new Error('Sesi tidak ditemukan');
+    if (sesi.status !== 'aktif') throw new Error('Sesi sudah selesai, scan tidak bisa ditambah');
+    const item = sesi.mode === 'itemize', rakMode = isRak_(sesi);
+    items.forEach(function (it) {                    // ★ barcode → SKU sebelum apa pun
+      const raw = String(it.sku || '').trim();
+      it.sku_in = raw; it.sku = raw ? resolveSku_(raw) : raw;
+    });
+    const skus = items.map(function (it) { return String(it.sku || '').trim(); }).filter(function (s) { return s; });
+    const mm = findMasterMany_(skus);                // dari cache; di luar kunci
+
+    const lock = LockService.getScriptLock();
+    lock.waitLock(30000);
+    try {
+      const log = sh_('scan_log'), n = log.getLastRow() - 1, ids = {}, tot = {}, have = {};
+      if (n > 0) log.getRange(2, 1, n, 8).getValues().forEach(function (r) {
+        if (String(r[1]) !== sesi.id) return;
+        ids[String(r[0])] = 1;
+        if (r[7] === 'valid') { const k = String(r[2]); have[rakMode ? k + '\t' + normRak_(r[4]) : k] = 1; tot[k] = (tot[k] || 0) + (Number(r[3]) || 0); }
+      });
+      const fresh = [], w = now_();
+      let dirty = false;
+      items.forEach(function (it) {
+        const sku = String(it.sku || '').trim(), sid = String(it.scan_id || '');
+        if (!sku) { results.push({ scan_id: sid, error: 'SKU kosong' }); return; }
+        const rak = rakMode ? normRak_(it.lokasi) : '';
+        if (rakMode && (!rak || rak === '-')) { results.push({ scan_id: sid, error: 'SKU kosong: rak / lokasi wajib diisi di mode Itemize + Rak' }); return; }
+        const hk = rakMode ? sku + '\t' + rak : sku;                       // mode rak: SKU sama di rak lain dicatat terpisah
+        const m = mm[sku], id = sid || Utilities.getUuid();
+        let baru, total;
+        if (ids[id]) { baru = true; total = tot[sku] || 0; }             // kiriman ulang dari antrean offline
+        else if (have[hk]) { baru = false; total = tot[sku] || 0; }       // sudah pernah discan di sesi ini
+        else {
+          const qty = item ? 1 : (m ? m.qty_system : 1);
+          fresh.push([id, sesi.id, sku, qty, rakMode ? rak : (item ? '-' : String(it.lokasi || '-')), user.nama, w, 'valid', 'scan']);
+          ids[id] = 1; have[hk] = 1; tot[sku] = (tot[sku] || 0) + qty; baru = true; total = tot[sku];
+        }
+        if (baru) dirty = true;
+        results.push({ scan_id: sid, data: Object.assign({
+          sku: sku, barcode: (it.sku_in && it.sku_in !== sku) ? it.sku_in : '', nama: m ? m.nama : '(Tidak ada di system)', ada_di_master: !!m,
+          qty_system: m ? m.qty_system : 0, total_fisik: total, baru: baru, mode: sesi.mode
+        }, rakInfo_(rakMode, m, rak)) });
+      });
+      appendRows_(log, 9, fresh, TEXT_COLS.scan_log);
+      if (dirty) markDirty_(sesi.id);
+      return { results: results };
+    } finally { lock.releaseLock(); }
+  },
+
+  // Progres + daftar SKU yang sudah discan (semua petugas). Dipakai untuk menyegarkan layar otomatis
+  // supaya scan petugas lain langsung terlihat. Jika "sig" sama dengan keadaan terakhir, daftar tidak dikirim ulang.
+  sync: function (req) {
+    const sesi = getSesiFast_(req.sesi_id);
+    if (!sesi) throw new Error('Sesi tidak ditemukan');
+    const master = masterSkus_(sesi.mode === 'itemize'), total = Object.keys(master).length;   // itemize: hanya SKU qty system > 0
+    const log = sh_('scan_log'), n = log.getLastRow() - 1, seen = {};
+    if (n > 0) log.getRange(2, 2, n, 7).getValues().forEach(function (r) {
+      if (String(r[0]) === sesi.id && r[6] === 'valid') seen[String(r[1])] = 1;
+    });
+    const list = Object.keys(seen);
+    let sudah = 0, luar = 0;
+    list.forEach(function (k) { if (master[k]) sudah++; else luar++; });
+    const progress = { mode: sesi.mode, total: total, sudah: sudah, belum: Math.max(total - sudah, 0), luar: luar,
+                       persen: total ? Math.round(sudah / total * 1000) / 10 : 0 };
+    const sig = log.getLastRow() + ':' + list.length + ':' + sudah;
+    if (req.sig && String(req.sig) === sig) return { same: true, sig: sig, progress: progress };
+    return { same: false, sig: sig, progress: progress, scanned: list };
+  },
+
+  undo: function (req, user) {
+    const sesi = getSesi_(req.sesi_id);
+    if (!sesi) throw new Error('Sesi tidak ditemukan');
+    if (sesi.status !== 'aktif') throw new Error('Sesi sudah selesai');
+    const lock = LockService.getScriptLock();
+    lock.waitLock(30000);
+    try {
+      const log = sh_('scan_log'), n = log.getLastRow() - 1;
+      if (n < 1) throw new Error('Belum ada scan');
+      const vals = log.getRange(2, 1, n, 9).getValues();
+      // Pilih baris yang dibatalkan: utamakan scan_id dari klien (scan teratas di riwayat),
+      // lalu SKU terbaru milik petugas, terakhir baris terbawah milik petugas (perilaku lama).
+      const wantId = String(req.scan_id || ''), wantSku = resolveSku_(String(req.sku || ''));
+      const mine = function (r) { return String(r[1]) === sesi.id && String(r[5]) === user.nama && r[7] === 'valid'; };
+      let pick = -1;
+      if (wantId) for (let i = n - 1; i >= 0; i--) { if (String(vals[i][0]) === wantId && mine(vals[i])) { pick = i; break; } }
+      if (pick < 0 && wantSku) for (let i = n - 1; i >= 0; i--) { if (String(vals[i][2]) === wantSku && mine(vals[i])) { pick = i; break; } }
+      if (pick < 0 && !wantId && !wantSku) for (let i = n - 1; i >= 0; i--) { if (mine(vals[i])) { pick = i; break; } }
+      if (pick >= 0) {
+        const r = vals[pick];
+        log.getRange(pick + 2, 8).setValue('dibatalkan');
+        const sku = String(r[2]), m = findMaster_(sku);
+        markDirty_(sesi.id);
+        return {
+          sku: sku, qty: Number(r[3]),
+          nama: m ? m.nama : '(Tidak ada di system)',
+          qty_system: m ? m.qty_system : 0,
+          total_fisik: sumFisik_(sesi.id, sku),
+          mode: sesi.mode
+        };
+      }
+      throw new Error('Tidak ada scan Anda yang bisa dibatalkan di sesi ini');
+    } finally { lock.releaseLock(); }
+  },
+
+  // Ubah qty fisik satu SKU: baris lama ditandai "diganti", baris baru dicatat (riwayat tetap ada)
+  setQty: function (req, user) {
+    const sku = resolveSku_(String(req.sku || '').trim());
+    const qty = Math.round(Number(req.qty));
+    if (!sku) throw new Error('SKU kosong');
+    if (isNaN(qty) || qty < 0 || qty > 9999) throw new Error('Qty harus 0 - 9999');
+    const sesi = getSesi_(req.sesi_id);
+    if (!sesi) throw new Error('Sesi tidak ditemukan');
+    if (sesi.mode === 'itemize') throw new Error('Mode itemize tidak memakai qty');
+    if (sesi.status !== 'aktif') throw new Error('Sesi sudah selesai');
+    const lock = LockService.getScriptLock();
+    lock.waitLock(30000);
+    try {
+      const log = sh_('scan_log'), n = log.getLastRow() - 1;
+      if (n > 0) log.getRange(2, 1, n, 9).getValues().forEach(function (r, i) {
+        if (String(r[1]) === sesi.id && String(r[2]) === sku && r[7] === 'valid') log.getRange(i + 2, 8).setValue('diganti');
+      });
+      log.appendRow([Utilities.getUuid(), sesi.id, sku, qty, String(req.lokasi || '-'), user.nama, now_(), 'valid', 'edit']);
+      markDirty_(sesi.id);
+      const m = findMaster_(sku);
+      return { sku: sku, nama: m ? m.nama : '(Tidak ada di system)', ada_di_master: !!m, qty_system: m ? m.qty_system : 0, total_fisik: qty };
+    } finally { lock.releaseLock(); }
+  },
+
+  // Daftar SKU yang sudah tercatat di sesi (untuk menu Edit qty), terbaru di atas
+  listCounted: function (req) {
+    const sesi = getSesi_(req.sesi_id);
+    if (!sesi) throw new Error('Sesi tidak ditemukan');
+    const master = {};
+    rows_('master').forEach(function (r) {
+      const k = String(r[0]).trim();
+      if (!k) return;
+      if (!master[k]) master[k] = { nama: String(r[1]), sys: 0 };
+      master[k].sys += Number(r[3]) || 0;
+    });
+    const agg = {};
+    rows_('scan_log').forEach(function (r, i) {
+      if (String(r[1]) !== sesi.id || r[7] !== 'valid') return;
+      const sku = String(r[2]), m = master[sku];
+      if (!agg[sku]) agg[sku] = { sku: sku, nama: m ? m.nama : '(Tidak ada di system)', qty_system: m ? m.sys : 0, qty_fisik: 0, idx: 0 };
+      agg[sku].qty_fisik += Number(r[3]) || 0;
+      agg[sku].idx = i;
+    });
+    const rows = Object.keys(agg).map(function (k) { return agg[k]; }).sort(function (a, b) { return b.idx - a.idx; });
+    return { rows: rows };
+  },
+
+  rekap: function (req) {
+    const sesi = getSesi_(req.sesi_id);
+    if (!sesi) throw new Error('Sesi tidak ditemukan');
+    return {
+      sesi: { sesi_id: sesi.id, nama_sesi: sesi.nama, status: sesi.status },
+      mode: sesi.mode,
+      rak: isRak_(sesi),
+      sheet: hasilName_(sesi.id),
+      rows: rekapOut_(rekapFull_(sesi), req.fmt),
+      fmt: req.fmt === 'n' || req.fmt === 'a' ? req.fmt : undefined
+    };
+  },
+
+  // Hapus sesi permanen: baris sesi, semua scan_log sesi, isi recycle_bin sesi, dan sheet hasilnya
+  deleteSesi: function (req, user) {
+    requireAdmin_(user);
+    const sesi = getSesi_(req.sesi_id);
+    if (!sesi) throw new Error('Sesi tidak ditemukan');
+    const lock = LockService.getScriptLock();
+    lock.waitLock(30000);
+    try {
+      const log = sh_('scan_log'), n = log.getLastRow() - 1;
+      const all = n > 0 ? log.getRange(2, 1, n, 9).getValues() : [];
+      const rest = all.filter(function (r) { return String(r[1]) !== sesi.id; });
+      const hapusScan = all.length - rest.length;
+      if (hapusScan) rewrite_(log, 9, rest, TEXT_COLS.scan_log);
+
+      const bin = binSheet_(), brows = binRows_();
+      const keep = brows.filter(function (r) { return String(r[4]) !== sesi.id; });
+      if (keep.length !== brows.length) rewrite_(bin, 12, keep, TEXT_COLS.recycle_bin);
+
+      const ss = SpreadsheetApp.getActiveSpreadsheet(), name = hasilName_(sesi.id);
+      const sistem = ['master', 'sesi', 'scan_log', 'users', 'recycle_bin'];
+      const hs = ss.getSheetByName(name);
+      let sheetDihapus = false;
+      if (hs && sistem.indexOf(name) < 0 && ss.getSheets().length > 1) { ss.deleteSheet(hs); sheetDihapus = true; }
+
+      const again = getSesi_(sesi.id);                       // baris sesi dihapus terakhir
+      if (again) sh_('sesi').deleteRow(again.row);
+      const c = CacheService.getScriptCache();
+      c.remove('sesi_' + sesi.id); c.remove('dirty_' + sesi.id);
+      return { sesi_id: sesi.id, scan: hapusScan, sheet: sheetDihapus ? name : '' };
+    } finally { lock.releaseLock(); }
+  },
+
+  // Import hasil scan dari file teks: setiap SKU dicatat seperti hasil scan (tipe 'import'), SKU yang sudah ada di sesi dilewati
+  importScans: function (req, user) {
+    requireAdmin_(user);
+    const sesi = getSesi_(req.sesi_id);
+    if (!sesi) throw new Error('Sesi tidak ditemukan');
+    if (sesi.status !== 'aktif') throw new Error('Sesi sudah selesai, tidak bisa import');
+    const item = sesi.mode === 'itemize', rakMode = isRak_(sesi);
+    const rows = (req.rows || []).slice(0, 500);
+    if (!rows.length) return { masuk: 0, dilewati: [], dibuat: [] };
+    const master = {};
+    rows_('master').forEach(function (r) {
+      const k = String(r[0]).trim();
+      if (!k) return;
+      if (!master[k]) master[k] = { nama: String(r[1]), sys: 0 };
+      master[k].sys += Number(r[3]) || 0;
+    });
+    const lock = LockService.getScriptLock();
+    lock.waitLock(30000);
+    try {
+      const log = sh_('scan_log'), n = log.getLastRow() - 1;
+      const have = {}, ids = {};
+      if (n > 0) log.getRange(2, 1, n, 8).getValues().forEach(function (r) {
+        if (String(r[1]) !== sesi.id) return;
+        ids[String(r[0])] = 1;
+        if (r[7] === 'valid') have[rakMode ? String(r[2]) + '\t' + normRak_(r[4]) : String(r[2])] = 1;
+      });
+      const out = [], skip = [], dibuat = [], w = now_();
+      rows.forEach(function (r) {
+        const sku = String(r.sku || '').trim();
+        if (!sku) return;
+        const id = String(r.scan_id || Utilities.getUuid());
+        const lok = rakMode ? normRak_(r.lokasi) : '';
+        if (rakMode && (!lok || lok === '-')) { skip.push(sku); return; }       // mode rak: baris tanpa rak dilewati
+        const hk = rakMode ? sku + '\t' + lok : sku;
+        const m = master[sku];
+        const q = (r.qty === null || r.qty === undefined || r.qty === '') ? null : Math.round(Number(r.qty));
+        const qty = item ? 1 : (q === null ? (m ? m.sys : 1) : q);
+        if (isNaN(qty) || qty < 0 || qty > 9999) { skip.push(sku); return; }
+        const info = { scan_id: id, sku: sku, nama: m ? m.nama : '(Tidak ada di system)', ada: !!m, qty: qty, rak: lok };
+        if (ids[id]) { dibuat.push(info); return; }          // kiriman ulang dari klien: sudah tercatat
+        if (have[hk]) { skip.push(sku); return; }
+        out.push([id, sesi.id, sku, qty, rakMode ? lok : (item ? '-' : (String(r.lokasi || '').trim() || '-')), user.nama, w, 'valid', 'import']);
+        have[hk] = 1; dibuat.push(info);
+      });
+      appendRows_(log, 9, out, TEXT_COLS.scan_log);
+      if (out.length) markDirty_(sesi.id);
+      return { masuk: dibuat.length, dilewati: skip, dibuat: dibuat };
+    } finally { lock.releaseLock(); }
+  },
+
+  // Link Google Sheet (seluruh file) dan tab hasil sesi terpilih, untuk tombol di menu Admin
+  sheetUrl: function (req, user) {
+    requireAdmin_(user);
+    const ss = SpreadsheetApp.getActiveSpreadsheet(), url = ss.getUrl();
+    let hasil = '';
+    if (req.sesi_id) { const hs = ss.getSheetByName(hasilName_(String(req.sesi_id))); if (hs) hasil = url + '#gid=' + hs.getSheetId(); }
+    return { url: url, hasil: hasil };
+  },
+
+  getToko: function (req, user) { requireAdmin_(user); return getToko_(); },
+
+  setToko: function (req, user) {
+    requireAdmin_(user);
+    const kode = cleanPart_(req.kode, 20).toUpperCase(), nama = cleanPart_(req.nama, 30);
+    if (!kode || !nama) throw new Error('Kode toko dan nama toko wajib diisi');
+    const p = PropertiesService.getScriptProperties();
+    p.setProperty('TOKO_KODE', kode); p.setProperty('TOKO_NAMA', nama);
+    return { kode: kode, nama: nama };
+  },
+
+  // Progres scan: sudah / belum / di luar system
+  progress: function (req) {
+    const sesi = getSesiFast_(req.sesi_id);
+    if (!sesi) throw new Error('Sesi tidak ditemukan');
+    const master = masterSkus_(sesi.mode === 'itemize'), total = Object.keys(master).length;   // itemize: hanya SKU qty system > 0
+    const log = sh_('scan_log'), n = log.getLastRow() - 1, seen = {};
+    if (n > 0) log.getRange(2, 2, n, 7).getValues().forEach(function (r) {
+      if (String(r[0]) === sesi.id && r[6] === 'valid') seen[String(r[1])] = 1;
+    });
+    let sudah = 0, luar = 0;
+    Object.keys(seen).forEach(function (k) { if (master[k]) sudah++; else luar++; });
+    return { mode: sesi.mode, total: total, sudah: sudah, belum: Math.max(total - sudah, 0), luar: luar,
+             persen: total ? Math.round(sudah / total * 1000) / 10 : 0 };
+  },
+
+  // Info data terakhir di recycle bin untuk sesi ini
+  binInfo: function (req, user) {
+    requireAdmin_(user);
+    const rows = binRows_().filter(function (r) { return String(r[4]) === String(req.sesi_id); });
+    if (!rows.length) return { ada: false };
+    const last = rows[rows.length - 1], id = String(last[0]);
+    const batch = rows.filter(function (r) { return String(r[0]) === id; });
+    return { ada: true, bin_id: id, dihapus_pada: String(last[1]), dihapus_oleh: String(last[2]), baris: batch.length, sku: uniqValid_(batch, 10, 5) };
+  },
+
+  // Reset: pindahkan semua hasil scan sesi ke recycle_bin, lalu kosongkan
+  resetSesi: function (req, user) {
+    requireAdmin_(user);
+    const sesi = getSesi_(req.sesi_id);
+    if (!sesi) throw new Error('Sesi tidak ditemukan');
+    if (sesi.status !== 'aktif') throw new Error('Sesi sudah selesai, tidak bisa direset');
+    const lock = LockService.getScriptLock();
+    lock.waitLock(30000);
+    try {
+      const log = sh_('scan_log'), n = log.getLastRow() - 1;
+      const all = n > 0 ? log.getRange(2, 1, n, 9).getValues() : [];
+      const mine = all.filter(function (r) { return String(r[1]) === sesi.id; });
+      const rest = all.filter(function (r) { return String(r[1]) !== sesi.id; });
+      if (!mine.length) throw new Error('Belum ada hasil scan di sesi ini');
+      const id = binId_(), waktu = now_();
+      appendRows_(binSheet_(), 12, mine.map(function (r) { return [id, waktu, user.nama].concat(r); }), TEXT_COLS.recycle_bin);  // simpan dulu
+      rewrite_(log, 9, rest, TEXT_COLS.scan_log);                                                                              // baru hapus
+      writeHasil_(sesi);
+      return { bin_id: id, baris: mine.length, sku: uniqValid_(mine, 7, 2) };
+    } finally { lock.releaseLock(); }
+  },
+
+  // Pulihkan data terakhir di recycle bin. Hasil scan yang ada sekarang dipindah ke bin sebagai gantinya.
+  restoreSesi: function (req, user) {
+    requireAdmin_(user);
+    const sesi = getSesi_(req.sesi_id);
+    if (!sesi) throw new Error('Sesi tidak ditemukan');
+    if (sesi.status !== 'aktif') throw new Error('Sesi sudah selesai, tidak bisa dipulihkan');
+    const lock = LockService.getScriptLock();
+    lock.waitLock(30000);
+    try {
+      const bin = binSheet_(), brows = binRows_();
+      const mineBin = brows.filter(function (r) { return String(r[4]) === sesi.id; });
+      if (!mineBin.length) throw new Error('Tidak ada data di recycle bin untuk sesi ini');
+      const bid = String(mineBin[mineBin.length - 1][0]);
+      const batch = mineBin.filter(function (r) { return String(r[0]) === bid; });
+
+      const log = sh_('scan_log'), n = log.getLastRow() - 1;
+      const all = n > 0 ? log.getRange(2, 1, n, 9).getValues() : [];
+      const cur = all.filter(function (r) { return String(r[1]) === sesi.id; });
+      const rest = all.filter(function (r) { return String(r[1]) !== sesi.id; });
+
+      let backup = '';
+      if (cur.length) {                                   // 1. amankan hasil scan saat ini
+        backup = binId_(); const w = now_();
+        appendRows_(bin, 12, cur.map(function (r) { return [backup, w, user.nama].concat(r); }), TEXT_COLS.recycle_bin);
+      }
+      rewrite_(log, 9, rest.concat(batch.map(function (r) { return r.slice(3); })), TEXT_COLS.scan_log);   // 2. pulihkan
+      const keep = binRows_().filter(function (r) { return String(r[0]) !== bid; });                        // 3. keluarkan dari bin
+      rewrite_(bin, 12, keep, TEXT_COLS.recycle_bin);
+      writeHasil_(sesi);
+      return { bin_id: bid, dipulihkan: batch.length, sku: uniqValid_(batch, 10, 5), backup: backup };
+    } finally { lock.releaseLock(); }
+  },
+
+  /* ===== Stock Balance Check: progres rak bersama ===== */
+  // Daftar rak + status + progres (dibaca semua perangkat).
+  rakList: function () { return { session: rakSession_(), raks: rakRows_().map(rakOut_) }; },
+
+  // RESET SESI OPNAME (admin). req.keepTargets = true → daftar rak + target dipertahankan, status & progres direset;
+  // false → daftar rak ikut dihapus. bc_scan & rak_selisih selalu dikosongkan. Semua HP otomatis ikut bersih saat sync berikutnya.
+  rakReset: function (req, user) {
+    requireAdmin_(user);
+    const lock = LockService.getScriptLock(); lock.waitLock(30000);
+    try {
+      [bcSh_(), selSh_()].forEach(function (sh) { const n = sh.getLastRow() - 1; if (n > 0) sh.getRange(2, 1, n, sh.getLastColumn()).clearContent(); });
+      const rk = rakSh_(), n = rk.getLastRow() - 1;
+      if (n > 0) {
+        if (req.keepTargets) {
+          const keep = rakRows_().map(function (r) { return [normRak_(r[0]), 'belum', '', 0, 0, Number(r[5]) || 0, now_(), '']; });
+          rk.getRange(2, 1, n, RAK_HDR.length).clearContent();
+          appendRows_(rk, RAK_HDR.length, keep, [1]);
+        } else rk.getRange(2, 1, n, RAK_HDR.length).clearContent();
+      }
+      const sid = String(new Date().getTime());
+      PropertiesService.getScriptProperties().setProperty('rak_session', sid);
+      return { session: sid };
+    } finally { lock.releaseLock(); }
+  },
+
+  // Tambah / ganti daftar target rak. req.raks = [{rak, target_sku}], req.replace = true (admin) mengosongkan daftar lama.
+  rakSetTargets: function (req, user) {
+    const lock = LockService.getScriptLock(); lock.waitLock(30000);
+    try {
+      const sh = rakSh_();
+      if (req.replace) {
+        requireAdmin_(user);
+        const n = sh.getLastRow() - 1; if (n > 0) sh.getRange(2, 1, n, RAK_HDR.length).clearContent();
+      }
+      const have = {}; rakRows_().forEach(function (r) { have[normRak_(r[0])] = 1; });
+      const add = [], w = now_();
+      (req.raks || []).forEach(function (x) {
+        const k = normRak_(x.rak); if (!k || k === '-' || have[k]) return;
+        have[k] = 1; add.push([k, 'belum', '', 0, 0, Number(x.target_sku) || 0, w, '']);
+      });
+      appendRows_(sh, RAK_HDR.length, add, [1]);
+      return { ditambah: add.length, total: rakRows_().length };
+    } finally { lock.releaseLock(); }
+  },
+
+  // Ubah status rak. req.updates = [{rak, status, catatan}]. Status: belum | proses | selesai | lewat.
+  rakUpdate: function (req, user) {
+    const lock = LockService.getScriptLock(); lock.waitLock(30000);
+    try {
+      const sh = rakSh_(), rows = rakRows_(), idx = {};
+      rows.forEach(function (r, i) { idx[normRak_(r[0])] = i; });
+      const w = now_(), add = [];
+      (req.updates || []).forEach(function (u) {
+        const k = normRak_(u.rak); if (!k) return;
+        const st = String(u.status || '').toLowerCase();
+        if (RAK_STATUS.indexOf(st) < 0) throw new Error('Status rak tidak valid: ' + st);
+        if (idx[k] === undefined) { add.push([k, st, user.nama, 0, 0, 0, w, String(u.catatan || '')]); return; }
+        const row = idx[k] + 2;
+        sh.getRange(row, 2, 1, 3).setValues([[st, user.nama, rows[idx[k]][3]]]);
+        sh.getRange(row, 7).setValue(w);
+        if (u.catatan !== undefined) sh.getRange(row, 8).setValue(String(u.catatan));
+      });
+      appendRows_(sh, RAK_HDR.length, add, [1]);
+      return { ok: true, diperbarui: (req.updates || []).length };
+    } finally { lock.releaseLock(); }
+  },
+
+  // Terima scan Stock Balance Check (langsung masuk sheet bc_scan) dan perbarui progres rak.
+  // req.rows = [{scan_id, waktu, rak, sku, nama, qty_scan, qty_system, perangkat}] — kiriman ulang (scan_id sama) diabaikan.
+  rakScanBatch: function (req, user) {
+    const items = req.rows || [];
+    if (!items.length) return { diterima: 0, duplikat: 0 };
+    const lock = LockService.getScriptLock(); lock.waitLock(30000);
+    try {
+      const bc = bcSh_(), n = bc.getLastRow() - 1, seen = {};
+      if (n > 0) bc.getRange(2, 1, n, 1).getValues().forEach(function (r) { seen[String(r[0])] = 1; });
+      const out = [], raksTouched = {};
+      let dup = 0;
+      items.forEach(function (it) {
+        const id = String(it.scan_id || ''); if (!id) return;
+        if (seen[id]) { dup++; return; }
+        seen[id] = 1;
+        const rak = normRak_(it.rak) || '-';
+        raksTouched[rak] = 1;
+        out.push([id, String(it.waktu || now_()), rak, String(it.sku || ''), String(it.nama || ''),
+                  Number(it.qty_scan) || 0, Number(it.qty_system) || 0, user.nama, String(it.perangkat || ''),
+                  (Number(it.qty_scan) || 0) - (Number(it.qty_system) || 0), '']);
+      });
+      appendRows_(bc, BC_HDR.length, out, [1, 3, 4]);
+
+      // perbarui progres rak: hitung ulang + status belum -> proses
+      const touched = Object.keys(raksTouched).filter(function (k) { return k !== '-'; });
+      if (touched.length) {
+        const cnt = rakRecount_(touched), sh = rakSh_(), rows = rakRows_(), idx = {}, w = now_(), add = [];
+        rows.forEach(function (r, i) { idx[normRak_(r[0])] = i; });
+        touched.forEach(function (k) {
+          const js = Object.keys(cnt.sku[k] || {}).length, jq = cnt.qty[k] || 0;
+          if (idx[k] === undefined) { add.push([k, 'proses', user.nama, js, jq, 0, w, '']); return; }
+          const row = idx[k] + 2, st = String(rows[idx[k]][1] || 'belum');
+          sh.getRange(row, 4, 1, 2).setValues([[js, jq]]);
+          if (st === 'belum' || st === 'lewat') sh.getRange(row, 2, 1, 2).setValues([['proses', user.nama]]);
+          sh.getRange(row, 7).setValue(w);
+        });
+        appendRows_(sh, RAK_HDR.length, add, [1]);
+      }
+      return { diterima: out.length, duplikat: dup };
+    } finally { lock.releaseLock(); }
+  },
+
+  // Selisih & belum-scan per rak. req.items = [{rak, rows:[{jenis, sku, nama, qty_sistem, qty_hitung}]}].
+  // Data lama TIDAK diganti: setiap kiriman ditambahkan di bawah data sebelumnya (kolom "diperbarui" = waktu kirim).
+  // Rak tanpa selisih dicatat 1 baris jenis BERSIH.
+  rakSelisih: function (req, user) {
+    const lock = LockService.getScriptLock(); lock.waitLock(30000);
+    try {
+      const sh = selSh_(), w = now_(), add = [];
+      (req.items || []).forEach(function (it) {
+        const k = normRak_(it.rak); if (!k) return;
+        const rows = it.rows || [];
+        if (!rows.length) add.push([k, 'BERSIH', '', '', 0, 0, 0, user.nama, w]);
+        rows.forEach(function (r) {
+          const a = Number(r.qty_sistem) || 0, b = Number(r.qty_hitung) || 0;
+          add.push([k, String(r.jenis || ''), String(r.sku || ''), String(r.nama || ''), a, b, b - a, user.nama, w]);
+        });
+      });
+      appendRows_(sh, SEL_HDR.length, add, [1, 3]);
+      return { baris: add.length };
+    } finally { lock.releaseLock(); }
+  },
+
+  // Hasil EDIT / HAPUS di History Stock Balance Check. req.ops = [{scan_id, qty_scan?, rak?, deleted?}].
+  // Mengubah baris yang sama di bc_scan (qty_scan, rak, kolom selisih otomatis, kolom diedit) atau menghapusnya,
+  // lalu menghitung ulang progres rak yang terkena.
+  rakScanUpdate: function (req, user) {
+    const ops = req.ops || [];
+    if (!ops.length) return { diubah: 0, dihapus: 0, tidakDitemukan: 0 };
+    const lock = LockService.getScriptLock(); lock.waitLock(30000);
+    try {
+      const sh = bcSh_(), n = sh.getLastRow() - 1;
+      if (n < 1) return { diubah: 0, dihapus: 0, tidakDitemukan: ops.length };
+      const data = sh.getRange(2, 1, n, BC_HDR.length).getValues(), pos = {};
+      data.forEach(function (r, i) { pos[String(r[0])] = i; });
+      const raks = {}, del = [], w = now_();
+      let upd = 0, miss = 0;
+      ops.forEach(function (op) {
+        const i = pos[String(op.scan_id || '')];
+        if (i === undefined) { miss++; return; }
+        const row = data[i];
+        raks[normRak_(row[2])] = 1;
+        if (op.deleted) { del.push(i + 2); return; }
+        if (op.qty_scan !== undefined && op.qty_scan !== null) {
+          row[5] = Number(op.qty_scan) || 0;
+          row[9] = row[5] - (Number(row[6]) || 0);
+        }
+        if (op.rak) { row[2] = normRak_(op.rak); raks[row[2]] = 1; }
+        row[10] = w + ' · ' + user.nama;
+        sh.getRange(i + 2, 1, 1, BC_HDR.length).setValues([row]);
+        upd++;
+      });
+      del.sort(function (a, b) { return b - a; }).forEach(function (r) { sh.deleteRow(r); });
+      rakRefreshCounts_(Object.keys(raks).filter(function (k) { return k && k !== '-'; }));
+      return { diubah: upd, dihapus: del.length, tidakDitemukan: miss };
+    } finally { lock.releaseLock(); }
+  },
+
+  /* ===== Itemize versi Android (native): salinan master di HP supaya scan tidak menunggu server ===== */
+  // Versi master (berubah tiap upload master) + jumlah baris.
+  masterInfo: function () { return { ver: masterVer_(), rows: Math.max(sh_('master').getLastRow() - 1, 0) }; },
+
+  // Unduh master per halaman (baris mentah: sku, nama, lokasi, qty_system, barcode). req.offset, req.limit (maks 8000).
+  masterDump: function (req) {
+    const sh = sh_('master'), n = Math.max(sh.getLastRow() - 1, 0);
+    const off = Math.max(Number(req.offset) || 0, 0), lim = Math.min(Math.max(Number(req.limit) || 5000, 1), 8000);
+    const cnt = Math.max(Math.min(lim, n - off), 0);
+    const rows = cnt > 0 ? sh.getRange(2 + off, 1, cnt, 5).getValues().map(function (r) {
+      return [String(r[0]).trim(), String(r[1]), String(r[2]).trim(), Number(r[3]) || 0, String(r[4] === null || r[4] === undefined ? '' : r[4]).trim()];
+    }) : [];
+    return { ver: masterVer_(), total: n, offset: off, rows: rows };
+  }
+};
