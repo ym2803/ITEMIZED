@@ -347,6 +347,7 @@
             <div><label for="mapNama">Nama barang</label><select id="mapNama"></select></div>
             <div><label for="mapLokasi">Lokasi</label><select id="mapLokasi"></select></div>
             <div><label for="mapQty">Qty system</label><select id="mapQty"></select></div>
+            <div><label for="mapBarcode">Barcode (opsional — dicocokkan ke SKU saat scan)</label><select id="mapBarcode"></select></div>
           </div>
           <label>Pratinjau hasil (5 baris pertama)</label>
           <div class="pvwrap"><table class="pv" id="pvTable"></table></div>
@@ -820,6 +821,7 @@ function renderItem(r, note, undone){
     : (r.rak && r.baru && r.rak_ok === true) ? '<span class="chip ok">✓ SKU dan rak sesuai</span>'
     : r.baru ? '<span class="chip ok">✓ Sudah discan</span>' : '<span class="chip over">⚠ Sudah pernah discan</span>';
   b.innerHTML = `<div class="sk">${esc(r.sku)}</div><div class="nm">${esc(r.nama)}</div>
+    ${r.barcode ? `<div class="meta"><span>Barcode <b>${esc(r.barcode)}</b> → SKU <b>${esc(r.sku)}</b></span></div>` : ''}
     ${r.rak ? `<div class="meta"><span>Rak scan: <b>${esc(r.rak_scan || '-')}</b> · Rak system: <b>${esc(r.rak_system || '-')}</b></span></div>` : ''}
     <div class="meta">${chip}${note ? `<span>${esc(note)}</span>` : ''}</div>`;
 }
@@ -830,6 +832,7 @@ function renderResult(r, note, undone){
     <div class="sk">${esc(r.sku)}</div>
     <div class="cnt"><span class="big">${r.total_fisik}</span><span class="cap">tersimpan</span></div>
     <div class="nm">${esc(r.nama)}</div>
+    ${r.barcode ? `<div class="meta"><span>Barcode <b>${esc(r.barcode)}</b> → SKU <b>${esc(r.sku)}</b></span></div>` : ''}
     <div class="meta">${statusChip(r.total_fisik, r.qty_system, r.ada_di_master !== false)}<span>System: <b>${r.qty_system}</b></span>${note ? `<span>${esc(note)}</span>` : ''}
       <button class="btn" id="btnTagEdit" style="min-height:40px;padding:6px 14px">Ubah qty</button></div>`;
   $('#btnTagEdit').onclick = () => openQty(r);
@@ -1323,10 +1326,12 @@ function parseCSV(text, forced){
 const UP = {kind: '', text: '', wb: null, fmt: [], raw: []};
 const MAP_KEY = 'cekrak_colmap';
 const FIELDS = [
-  {k: 'sku',    sel: '#mapSku',    req: true,  syn: ['sku', 'barcode', 'kode barang', 'kode_barang', 'kode', 'item code', 'plu', 'ean', 'upc', 'artikel']},
+  {k: 'sku',    sel: '#mapSku',    req: true,  syn: ['sku', 'kode barang', 'kode_barang', 'kode', 'item code', 'plu', 'artikel']},
   {k: 'nama',   sel: '#mapNama',   req: false, syn: ['nama_barang', 'nama barang', 'nama', 'deskripsi', 'description', 'item name', 'product', 'barang']},
   {k: 'lokasi', sel: '#mapLokasi', req: false, syn: ['lokasi', 'location', 'rak', 'bin', 'gudang']},
-  {k: 'qty',    sel: '#mapQty',    req: false, syn: ['qty_system', 'qty system', 'qty', 'stok', 'stock', 'jumlah', 'saldo', 'quantity', 'on hand']}
+  {k: 'qty',    sel: '#mapQty',    req: false, syn: ['qty_system', 'qty system', 'qty', 'stok', 'stock', 'jumlah', 'saldo', 'quantity', 'on hand']},
+  // ★ BARCODE (opsional): hasil scan barcode otomatis diganti SKU-nya. Beberapa barcode satu SKU: pisahkan dengan koma / titik koma.
+  {k: 'barcode', sel: '#mapBarcode', req: false, syn: ['barcode', 'bar code', 'barcode_scan', 'kode barcode', 'ean', 'upc', 'gtin']}
 ];
 const colLetter = i => { let s = '', n = i + 1; while (n > 0){ const m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); } return s; };
 const normH = v => String(v ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
@@ -1354,7 +1359,7 @@ function fillMapSelects(){
       if (pick < 0 && f.k !== 'qty') pick = hn.findIndex(h => h && f.syn.some(s => s.length > 3 && h.includes(s)));
     }else{
       if (saved && saved.byIndex && saved.byIndex[f.k] < n) pick = saved.byIndex[f.k];
-      else if (fi < n) pick = fi;
+      else if (fi < n && f.k !== 'barcode') pick = fi;
     }
     sel.value = String(pick);
   });
@@ -1384,7 +1389,7 @@ function buildData(){
     const txt = c => c >= 0 ? String(r[c] ?? '').trim() : '';
     let qty = 0;
     if (m.qty >= 0){ qty = parseQty(rw[m.qty]); if (isNaN(qty)){ badQty++; qty = 0; } }
-    out.push([sku, txt(m.nama), txt(m.lokasi), qty]);
+    out.push([sku, txt(m.nama), txt(m.lokasi), qty, txt(m.barcode)]);
   }
   return {data: out, badQty};
 }
@@ -1395,7 +1400,7 @@ function renderPreview(){
     tbl.innerHTML = ''; $('#pvInfo').textContent = 'Pilih kolom SKU / barcode dulu.'; $('#btnUpload').disabled = true; return;
   }
   const {data, badQty} = buildData();
-  tbl.innerHTML = '<tr><th>SKU</th><th>Nama barang</th><th>Lokasi</th><th>Qty system</th></tr>' +
+  tbl.innerHTML = '<tr><th>SKU</th><th>Nama barang</th><th>Lokasi</th><th>Qty system</th><th>Barcode</th></tr>' +
     data.slice(0, 5).map(r => '<tr>' + r.map(v => `<td>${esc(String(v))}</td>`).join('') + '</tr>').join('');
   $('#pvInfo').textContent = data.length
     ? `${data.length} baris data akan diupload.` + (badQty ? ` ${badQty} qty bukan angka, dianggap 0.` : '')
@@ -1456,7 +1461,7 @@ $('#btnUpload').onclick = async () => {
   $('#btnUpload').disabled = true;
   try{
     for (let i = 0; i < data.length; i += CHUNK){
-      await api('uploadMaster', {rows: data.slice(i, i + CHUNK), append: i > 0});
+      await api('uploadMaster', {rows: data.slice(i, i + CHUNK), append: i > 0, hasBarcode: m.barcode >= 0});
       bar.firstElementChild.style.width = Math.min(100, Math.round((i + CHUNK) / data.length * 100)) + '%';
       $('#upMsg').textContent = `Terkirim ${Math.min(i + CHUNK, data.length)} dari ${data.length} baris`;
     }
